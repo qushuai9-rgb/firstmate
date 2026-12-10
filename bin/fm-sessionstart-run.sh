@@ -42,6 +42,9 @@
 # preflight. A lock another live session holds and a truncated digest are
 # reported inside the digest, while broken GitHub auth arrives through the
 # deferred network result inline or as a wake, for exactly that reason.
+# A fresh clone has no gitignored state dir yet; a root that otherwise
+# qualifies as primary gets one created here before the scope check runs, so
+# the first session takes the helm without a manual `mkdir state`.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -84,9 +87,19 @@ stand_down() {
 
 # The same two eligibility owners the nudge wrapper uses, so a no-mistakes gate
 # agent and an unmarked task worktree can never run a session start for a home
-# they do not own. Pi's preflight-only status preserves that intentional silence
-# without mistaking it for a failed eligible attempt that needs the manual nudge.
+# they do not own. A marked secondmate home IS eligible on purpose: it owns its
+# own state, lock, and watcher, and bin/fm-session-start.sh runs the home-scoped
+# secondmate startup there (see its header). Standing a secondmate down here would
+# skip the only command that takes its lock and reconciles it from disk.
 fm_is_gate_agent "$FM_ROOT" && stand_down
+fm_root_is_secondmate_home "$FM_HOME" && stand_down
+if [ ! -d "$STATE" ] && fm_primary_root_matches "$FM_ROOT"; then
+  if ! MKDIR_ERR=$(mkdir -p "$STATE" 2>&1); then
+    printf 'fm-sessionstart-run: startup could not create the state directory %s: %s\n' \
+      "$STATE" "${MKDIR_ERR##*: }" >&2
+    stand_down
+  fi
+fi
 fm_primary_scope_matches "$FM_ROOT" "$STATE" || stand_down
 
 session_start_completed() {

@@ -481,6 +481,10 @@
       "audience": "maintainer-verification"
     },
     {
+      "path": "docs/verification/provider-reach.md",
+      "audience": "maintainer-verification"
+    },
+    {
       "path": "docs/verification/dispatch-resolve.md",
       "audience": "maintainer-verification"
     },
@@ -506,6 +510,10 @@
     },
     {
       "path": "docs/verification/runtime-backends.md",
+      "audience": "maintainer-verification"
+    },
+    {
+      "path": "docs/verification/teardown-merge-claim.md",
       "audience": "maintainer-verification"
     },
     {

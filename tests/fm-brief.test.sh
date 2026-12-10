@@ -294,6 +294,76 @@ ROWS
   pass "fm-brief.sh: --yolo and scout/secondmate --mode are refused, never silently dropped"
 }
 
+test_worker_briefs_include_post_merge_verification_and_decision_context() {
+  local home id brief base_brief
+  home="$TMP_ROOT/post-merge-rules-home"
+  mkdir -p "$home/data"
+  for mode in no-mistakes direct-PR; do
+    id="brief-post-merge-$mode"
+    FM_HOME="$home" "$ROOT/bin/fm-brief.sh" "$id" sample --mode "$mode" >/dev/null 2>&1 \
+      || fail "$mode brief scaffold failed"
+    brief="$home/data/$id/brief.md"
+    assert_no_grep "Firstmate performs the merge procedure" "$brief" \
+      "$mode brief must not promise a Firstmate merge procedure"
+    assert_grep "Never merge a PR." "$brief" \
+      "$mode brief must reserve PR merges for the configured authority"
+    assert_no_grep "You may merge" "$brief" \
+      "$mode brief must not authorize worker PR merges"
+    assert_no_grep "Firstmate merges the PR" "$brief" \
+      "$mode brief must not add a Firstmate merge mechanism"
+    assert_no_grep "Firstmate end-to-end tests and recalculates" "$brief" \
+      "$mode brief must not promise a Firstmate post-merge test procedure"
+    assert_no_grep "Firstmate reverts to the state before the merge" "$brief" \
+      "$mode brief must not grant rollback authority in worker instructions"
+    assert_grep "The configured merge authority decides whether to merge the PR" "$brief" \
+      "$mode brief must leave the merge decision to configured authority"
+    assert_grep "You never merge a PR." "$brief" \
+      "$mode brief must state workers never merge"
+    assert_grep "Append \`done [at=<epoch>]: PR {url}" "$brief" \
+      "$mode brief must tell workers to report the ready PR and stop"
+  done
+
+  # A named PR base must be the branch the mandatory checks validate against, so
+  # a release/x PR is tested against release/x rather than the repository default.
+  for mode in no-mistakes direct-PR; do
+    id="brief-base-branch-$mode"
+    FM_HOME="$home" "$ROOT/bin/fm-brief.sh" "$id" sample --mode "$mode" --base-branch release/x >/dev/null 2>&1 \
+      || fail "$mode base-branch brief scaffold failed"
+    base_brief="$home/data/$id/brief.md"
+    assert_no_grep "Firstmate performs the merge procedure" "$base_brief" \
+      "$mode brief must not render the removed Firstmate merge procedure"
+    assert_no_grep "verify in a disposable worktree" "$base_brief" \
+      "$mode brief must not add merge-procedure steps for named bases"
+    assert_no_grep "Firstmate end-to-end tests and recalculates" "$base_brief" \
+      "$mode brief must not promise an out-of-scope merge procedure for named bases"
+    assert_grep "Never merge a PR." "$base_brief" \
+      "$mode brief must retain the worker merge prohibition for named bases"
+    assert_no_grep "You may merge" "$base_brief" \
+      "$mode brief must not authorize workers to merge the named-base PR"
+  done
+
+  for kind in scout secondmate; do
+    id="brief-decision-context-$kind"
+    if [ "$kind" = scout ]; then
+      FM_HOME="$home" "$ROOT/bin/fm-brief.sh" "$id" sample --scout >/dev/null 2>&1 \
+        || fail "scout brief scaffold failed"
+    else
+      FM_HOME="$home" "$ROOT/bin/fm-brief.sh" "$id" --secondmate --no-projects >/dev/null 2>&1 \
+        || fail "secondmate charter scaffold failed"
+    fi
+    brief="$home/data/$id/brief.md"
+    if [ "$kind" = scout ]; then
+      assert_grep 'background and each option with its consequence' "$brief" \
+        "$kind brief must require decision background and option consequences"
+    else
+      assert_grep 'consequence of each option' "$brief" \
+        "$kind brief must require decision background and option consequences"
+    fi
+    assert_no_grep 'summary of options' "$brief" "$kind brief must not retain the underspecified decision template"
+  done
+  pass "fm-brief.sh: worker merge prohibition and decision context render in all briefs"
+}
+
 test_faster_paths_use_configured_authority_without_stacked_review() {
   local home id brief
   home="$TMP_ROOT/configured-authority-home"
@@ -321,6 +391,69 @@ test_faster_paths_use_configured_authority_without_stacked_review() {
   assert_no_grep "pass \`--intent\` as only this brief's \`## Captain's intent\`" "$home/data/$id/brief.md" \
     "direct-PR brief must not include the no-mistakes --intent contract"
   pass "fm-brief.sh: faster paths use configured authority without stacked review"
+}
+
+# The no-mistakes handoff `done: {summary}` is what firstmate reads to start the
+# pipeline, so it stays; but a worker that reads it as completion stops one wake
+# round short of its PR. The shared notice owns that semantics once - a commit is
+# not completion, the shape's own CI-green (or published-for-review) report is -
+# and both no-mistakes arms keep only their shape-specific sentences, so the
+# wording cannot drift between them. The notice must name no status verb:
+# bin/fm-classify-lib.sh owns that verb and FM_CLASSIFY_PAUSED_VERB overrides it.
+test_no_mistakes_dod_commit_is_not_completion() {
+  local home id flags label brief declared notice pointer
+  home="$TMP_ROOT/commit-not-done-home"
+  mkdir -p "$home/data"
+  for spec in \
+    'nm-plain|--mode no-mistakes|pr' \
+    'nm-gerrit|--mode no-mistakes --forge gerrit|change'; do
+    id=${spec%%|*}
+    spec=${spec#*|}
+    flags=${spec%|*}
+    label=${spec##*|}
+    # shellcheck disable=SC2086  # the flags must word-split into brief arguments
+    FM_HOME="$home" "$ROOT/bin/fm-brief.sh" "$id" some-proj $flags >/dev/null 2>&1
+    brief="$home/data/$id/brief.md"
+    assert_present "$brief" "$label: brief was not scaffolded"
+    assert_no_grep "The task is complete only when committed on your branch." "$brief" \
+      "$label: DoD still says the task is complete when committed"
+    assert_grep "When the work is committed, append \`done [at=<epoch>]: {summary}\` to the status file and stop." "$brief" \
+      "$label: DoD does not require the commit-time handoff"
+    assert_grep "never reports this task complete: it only hands control to the pipeline" "$brief" \
+      "$label: DoD does not say the handoff done is not completion"
+    assert_grep "Append that handoff \`done: {summary}\` when the work is committed: it is required, and it is not completion." "$brief" \
+      "$label: DoD does not state the handoff is required but not completion"
+    assert_grep "After that handoff, never report a later stage as \`done: {summary}\`: a stage short of that report is not a result." "$brief" \
+      "$label: DoD lets a later stage be reported as done"
+    # shellcheck disable=SC2016  # single quotes are deliberate: the backticks must stay literal
+    case "$label" in
+      pr) declared='The only `done:` that completes this task is `done: PR <url> checks green`' ;;
+      change) declared='The only `done:` that completes this task is `done: PR <change url> published for review`' ;;
+      *) fail "$label: test spec names no completing report" ;;
+    esac
+    assert_grep "$declared" "$brief" \
+      "$label: DoD does not name this shape's completing report"
+    # Exactly one owner: the completing report appears once, not per shape copy.
+    # shellcheck disable=SC2016  # single quotes are deliberate: the backticks must stay literal
+    [ "$(grep -Fc -- 'The only `done:` that completes this task is' "$brief")" = 1 ] \
+      || fail "$label: the completing report is defined more than once"
+    # The notice must stay verb-free: a literal here would drift from a home
+    # that aliases the declared-wait verb.
+    notice="$home/$id-notice.txt"
+    awk '/never reports this task complete/{inside=1} inside{print} inside && /^$/{exit}' \
+      "$brief" >"$notice"
+    assert_grep "never reports this task complete" "$notice" \
+      "$label: the handoff notice was not located for the verb-free check"
+    assert_grep "stage short of that report is not a result" "$notice" \
+      "$label: the verb-free check did not cover the whole handoff notice"
+    if grep -Eq 'paused|awaiting|working|FM_CLASSIFY_PAUSED_VERB' "$notice"; then
+      fail "$label: the handoff notice names a status verb"
+    fi
+    # And the rejected first-draft phrasing must not come back.
+    assert_no_grep "a commit is not a result to report" "$brief" \
+      "$label: DoD still carries the rejected commit-is-not-a-result phrasing"
+  done
+  pass "fm-brief.sh: no-mistakes DoDs make the pre-PR done a handoff, not completion"
 }
 
 # A PR-based ship must not report done on a draft, which cannot be merged; a
@@ -920,7 +1053,8 @@ SIGNALS
 test_ship_and_scout_teach_validation_round_pause() {
   local home kind id brief
   home="$TMP_ROOT/validation-round-pause-home"
-  mkdir -p "$home/data"
+  mkdir -p "$home/data" "$home/config"
+  : > "$home/config/wait-no-turns"
 
   for kind in ship scout; do
     id="brief-validation-round-pause-$kind"
@@ -930,6 +1064,12 @@ test_ship_and_scout_teach_validation_round_pause() {
       FM_HOME="$home" "$ROOT/bin/fm-brief.sh" "$id" firstmate --mode no-mistakes >/dev/null 2>&1
     fi
     brief="$home/data/$id/brief.md"
+    assert_grep "your own validation round, which you declare once just before its blocking hold" "$brief" \
+      "$kind brief did not teach workers to declare their validation-round wait before holding it"
+    assert_grep "append \`paused:\` once just before its first blocking command, then stay in the command" "$brief" \
+      "$kind brief's Waiting section does not declare the validation round once and then hold it"
+    assert_no_grep "is not a \`paused:\` wait" "$brief" \
+      "$kind brief still tells workers never to declare a wait they hold in a command"
     assert_grep "your own validation round" "$brief" \
       "$kind brief did not teach workers to declare their validation-round wait"
     assert_grep 'Before ending your turn with your own background shell or monitor still running' "$brief" \
@@ -941,7 +1081,7 @@ test_ship_and_scout_teach_validation_round_pause() {
     assert_grep 'Do not declare active implementation or reasoning as a wait' "$brief" \
       "$kind brief did not limit the declaration to actual waits"
   done
-  pass "fm-brief.sh: ship and scout scaffolds teach validation-round pauses"
+  pass "fm-brief.sh: ship and scout scaffolds declare a validation-round pause once, then hold it"
 }
 
 test_scout_and_secondmate_load_decision_hold_policy() {
@@ -963,9 +1103,8 @@ test_scout_and_secondmate_load_decision_hold_policy() {
   pass "fm-brief.sh: investigation and visual-review completions load the shared decision policy"
 }
 
-# A scout brief offers the Lavish review loop only when bootstrap confirms the
-# supported lavish-axi floor at scaffold time; a missing or older build gets a
-# text-report instruction instead, so a scout never drives a below-floor Lavish.
+# A scout brief offers the Lavish review loop for every compatible board version,
+# including older builds that use the legacy reply path.
 test_scout_lavish_line_follows_presentation_floor() {
   local base label version expect case_dir fakebin brief n=0
   local hosting='use the lavish-axi rule'
@@ -990,9 +1129,11 @@ test_scout_lavish_line_follows_presentation_floor() {
       assert_no_grep "$hosting" "$brief" "$label: scout brief offered a below-floor Lavish"
     fi
   done <<'ROWS'
-lavish-axi at the floor^0.1.77^hosting
-lavish-axi above the floor^0.2.0^hosting
-lavish-axi just below the floor^0.1.76^text
+lavish-axi at the board compatibility floor^0.1.77^hosting
+lavish-axi below the reply feature floor^0.1.79^hosting
+lavish-axi at the reply feature floor^0.1.80^hosting
+lavish-axi above the reply feature floor^0.2.0^hosting
+lavish-axi below the board compatibility floor^0.1.76^text
 absent lavish-axi^absent^text
 ROWS
   pass "fm-brief.sh: scout Lavish hosting follows the bootstrap lavish-axi floor"
@@ -1023,6 +1164,68 @@ test_scout_and_secondmate_scaffold() {
   assert_no_grep "{FIRSTMATE_SPEC}" "$brief" \
     "secondmate charter must not carry the Firstmate spec placeholder"
   pass "fm-brief: scout and secondmate code paths still scaffold well-formed briefs"
+}
+
+# Contract: a waiting worker spends no turns. A decision wait ends the turn, an
+# external wait sleeps in one bounded blocking shell command sized per harness,
+# and a waiting worker neither polls its inbox nor polls a pipeline between holds.
+test_workers_wait_without_spending_turns() {
+  local home id brief
+  home="$TMP_ROOT/wait-home"
+  mkdir -p "$home/data" "$home/config"
+  : > "$home/config/wait-no-turns"
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-wait-ship some-proj --mode no-mistakes >/dev/null 2>&1 \
+    || fail "fm-brief.sh ship scaffold exited non-zero"
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-wait-scout some-proj --scout >/dev/null 2>&1 \
+    || fail "fm-brief.sh scout scaffold exited non-zero"
+  for id in brief-wait-ship brief-wait-scout; do
+    brief="$home/data/$id/brief.md"
+    assert_grep "end your turn at once" "$brief" "$id: a decision wait must end the turn"
+    assert_grep "with ONE blocking shell command that returns when the state changes" "$brief" \
+      "$id: an external wait must sleep in one blocking shell command"
+    assert_grep "gh pr checks <pr> --watch" "$brief" "$id: the CI wait primitive is missing"
+    assert_grep "a \`timeout\` of at most 2700 seconds" "$brief" "$id: the Pi ceiling is missing"
+    assert_grep "its maximum \`timeout\` of 600000 ms" "$brief" "$id: the Claude Code ceiling is missing"
+    assert_grep "empty \`write_stdin\` polls of up to 300000 ms" "$brief" "$id: the Codex ceiling is missing"
+    assert_grep "is the sanctioned foreground wait" "$brief" \
+      "$id: the wait a Claude Code worker may use is not named"
+    assert_grep "reattach with \`no-mistakes axi run --wait\` instead, and never send the same \`respond\` again" "$brief" \
+      "$id: a timed-out respond must reattach with axi run, never resend its answer"
+    assert_grep "Do not poll or list the inbox while waiting; a waiting instruction rings." "$brief" \
+      "$id: polling the inbox while waiting is not forbidden"
+    assert_grep "natural checkpoint" "$brief" "$id: the flag dropped the natural-checkpoint inbox check"
+  done
+  brief="$home/data/brief-wait-ship/brief.md"
+  assert_grep "issue the same foreground call again" "$brief" \
+    "the no-mistakes DOD must reattach with the same foreground call"
+  assert_no_grep "background the drive call" "$brief" "the no-mistakes DOD still backgrounds the drive call"
+
+  FM_SECONDMATE_CHARTER='Supervise the alpha domain.' \
+    FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-wait-sm --secondmate --no-projects >/dev/null 2>&1 \
+    || fail "fm-brief.sh secondmate scaffold exited non-zero"
+  brief="$home/data/brief-wait-sm/brief.md"
+  assert_grep "Do not poll or list the inbox while waiting; a waiting instruction rings." "$brief" \
+    "secondmate: polling the inbox while waiting is not forbidden"
+  assert_grep "natural checkpoint" "$brief" "secondmate: the flag dropped the natural-checkpoint inbox check"
+  pass "fm-brief: workers end the turn on a decision, wait in one bounded shell command, and never poll"
+}
+
+# Without config/wait-no-turns the scaffold matches the pre-flag brief and drive text.
+test_wait_no_turns_absent_keeps_the_previous_brief() {
+  local home brief
+  home="$TMP_ROOT/wait-off"
+  mkdir -p "$home/data"
+  [ ! -e "$home/config/wait-no-turns" ]
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-wait-off some-proj --mode no-mistakes >/dev/null 2>&1 \
+    || fail "fm-brief.sh ship scaffold exited non-zero"
+  brief="$home/data/brief-wait-off/brief.md"
+  assert_no_grep "end your turn at once" "$brief" "an absent flag still added the waiting section"
+  assert_grep "natural checkpoint" "$brief" "an absent flag dropped the unprompted inbox check"
+  assert_no_grep "Do not poll or list the inbox while waiting" "$brief" "an absent flag still added the no-poll inbox line"
+  assert_grep "background the drive call" "$brief" "an absent flag replaced the backgrounded drive text"
+  assert_no_grep "issue the same foreground call again" "$brief" \
+    "an absent flag still asked for the foreground reattach"
+  pass "fm-brief: without config/wait-no-turns the brief and drive text stay as they were"
 }
 
 test_worker_role_scope() {
@@ -1104,6 +1307,76 @@ test_home_brief_include_is_appended_last() {
   assert_contains "$out" "brief-include.md must be a readable regular file" "unusable include refusal did not name the file"
   assert_absent "$home/data/include-unusable" "an unusable include left a partial scaffold behind"
   pass "fm-brief.sh: the home brief include lands last on ship and scout, verbatim, and fails closed"
+}
+
+# --base-branch names the branch a task starts from and a ship's PR targets. It is
+# recorded as a Base branch line under # Setup, which fm-spawn reads back, and is
+# refused where no pull request carries the work.
+test_base_branch_is_rendered_and_bounded() {
+  local home out rc brief base meta_base
+  home="$TMP_ROOT/base-branch-home"
+  mkdir -p "$home/data"
+  # shellcheck source=bin/fm-dod-lib.sh
+  . "$ROOT/bin/fm-dod-lib.sh"
+
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-base-dp-b1 some-proj --mode direct-PR --base-branch feature/hub >/dev/null 2>&1 \
+    || fail "direct-PR --base-branch should scaffold"
+  brief="$home/data/brief-base-dp-b1/brief.md"
+  base=$(fm_brief_base_branches "$brief")
+  [ "$base" = feature/hub ] || fail "the direct-PR brief recorded base '$base', not feature/hub"
+  # shellcheck disable=SC2016  # literal backticks in rendered prose must stay unexpanded
+  assert_grep 'open a PR with `gh-axi` that is ready for review, not a draft, against the base branch `feature/hub` (`--base feature/hub`)' "$brief" \
+    "the direct-PR definition of done does not target the base branch"
+  # shellcheck disable=SC2016
+  assert_grep 'Never push to the base branch `feature/hub` or the default branch' "$brief" \
+    "the direct-PR safety rule does not protect the base branch"
+
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-base-nm-b2 some-proj --mode no-mistakes --base-branch release/1.2 >/dev/null 2>&1 \
+    || fail "no-mistakes --base-branch should scaffold"
+  brief="$home/data/brief-base-nm-b2/brief.md"
+  # shellcheck disable=SC2016
+  assert_grep 'pass `--base-branch release/1.2` on every `no-mistakes axi run`' "$brief" \
+    "the no-mistakes definition of done does not pass the base branch to the pipeline"
+
+  # A base git accepts but the shell would expand is quoted in worker commands.
+  # shellcheck disable=SC2016  # the literal $HOTFIX is the point
+  meta_base='release/$HOTFIX'
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-base-meta-b8 some-proj --mode no-mistakes --base-branch "$meta_base" >/dev/null 2>&1 \
+    || fail "no-mistakes --base-branch with a shell metacharacter should scaffold"
+  brief="$home/data/brief-base-meta-b8/brief.md"
+  base=$(fm_brief_base_branches "$brief")
+  [ "$base" = "$meta_base" ] || fail "the brief recorded base '$base', not $meta_base"
+  # shellcheck disable=SC2016
+  assert_grep 'pass `--base-branch release/\$HOTFIX` on every' "$brief" \
+    "the no-mistakes command did not shell-quote the base branch"
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-base-meta-b9 some-proj --mode direct-PR --base-branch "$meta_base" >/dev/null 2>&1 \
+    || fail "direct-PR --base-branch with a shell metacharacter should scaffold"
+  # shellcheck disable=SC2016
+  assert_grep '(`--base release/\$HOTFIX`)' "$home/data/brief-base-meta-b9/brief.md" \
+    "the direct-PR command did not shell-quote the base branch"
+
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-base-scout-b3 some-proj --scout --base-branch feature/hub >/dev/null 2>&1 \
+    || fail "scout --base-branch should scaffold"
+  base=$(fm_brief_base_branches "$home/data/brief-base-scout-b3/brief.md")
+  [ "$base" = feature/hub ] || fail "the scout brief recorded base '$base', not feature/hub"
+
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-base-none-b4 some-proj --mode direct-PR >/dev/null 2>&1
+  brief="$home/data/brief-base-none-b4/brief.md"
+  ! fm_brief_base_branches "$brief" >/dev/null || fail "a brief without --base-branch recorded a base"
+  assert_grep 'at a detached HEAD on a clean default branch.' "$brief" \
+    "a brief without --base-branch changed its default-branch setup line"
+
+  out=$(FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-base-lo-b5 some-proj --mode local-only --base-branch feature/hub 2>&1); rc=$?
+  [ "$rc" -ne 0 ] || fail "local-only --base-branch should be refused"
+  assert_contains "$out" "mode=local-only" "the local-only refusal did not explain itself"
+  out=$(FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-base-bad-b6 some-proj --mode direct-PR --base-branch 'bad..name' 2>&1); rc=$?
+  [ "$rc" -ne 0 ] || fail "an invalid base branch name should be refused"
+  out=$(FM_HOME="$home" FM_SECONDMATE_CHARTER=charter "$ROOT/bin/fm-brief.sh" brief-base-sm-b7 --secondmate --no-projects --base-branch feature/hub 2>&1); rc=$?
+  [ "$rc" -ne 0 ] || fail "a secondmate charter should refuse --base-branch"
+  for id in brief-base-lo-b5 brief-base-bad-b6 brief-base-sm-b7; do
+    [ ! -e "$home/data/$id/brief.md" ] || fail "a refused --base-branch scaffold wrote $id"
+  done
+  pass "fm-brief.sh: --base-branch records the base, targets the PR at it, and is refused where no PR carries it"
 }
 
 # (a) An unregistered/default project - no --branch-prefix passed at all - must
@@ -1332,9 +1605,11 @@ test_ship_modes_generate_clean_briefs
 test_ship_mode_is_required_and_closed_set
 test_ship_mode_is_explicit_not_registry
 test_delivery_flags_are_refused_where_they_do_not_apply
+test_worker_briefs_include_post_merge_verification_and_decision_context
 test_faster_paths_use_configured_authority_without_stacked_review
 test_no_mistakes_dod_wording
 test_no_mistakes_dod_green_detection
+test_no_mistakes_dod_commit_is_not_completion
 test_pr_based_dod_requires_non_draft
 test_ask_user_escalation_format
 test_ship_project_memory_wording
@@ -1351,7 +1626,10 @@ test_ship_and_scout_teach_validation_round_pause
 test_scout_and_secondmate_load_decision_hold_policy
 test_scout_and_secondmate_scaffold
 test_scout_lavish_line_follows_presentation_floor
+test_workers_wait_without_spending_turns
+test_wait_no_turns_absent_keeps_the_previous_brief
 test_home_brief_include_is_appended_last
+test_base_branch_is_rendered_and_bounded
 test_ship_branch_prefix_defaults_to_legacy_fm
 test_ship_branch_prefix_override_is_consistent_across_modes
 test_ship_branch_prefix_empty_override_yields_bare_task_id

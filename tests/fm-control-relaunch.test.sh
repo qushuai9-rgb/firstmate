@@ -27,6 +27,8 @@ set -u
 . "$ROOT/bin/fm-trace-context-lib.sh"
 # shellcheck source=/dev/null
 . "$ROOT/bin/fm-tasks-axi-lib.sh"
+# shellcheck source=bin/fm-pr-lib.sh
+. "$ROOT/bin/fm-pr-lib.sh"
 
 CONTROL="$ROOT/bin/fm-control.sh"
 SPAWN="$ROOT/bin/fm-spawn.sh"
@@ -814,6 +816,54 @@ test_worker_account_pin_follows_the_relaunch() {
   pass "fm-control relaunch: the replacement follows the home's current worker account pin"
 }
 
+test_pi_exclude_tools_follow_the_relaunch() {
+  local dir out rc id=rl-pi-excl
+  dir=$(new_case pi-exclude "$id")
+  add_ship_task "$dir" "$id" pi
+  printf pi > "$dir/fake/command"
+  printf pi > "$dir/fake/becomes"
+  printf '#!/usr/bin/env bash\nprintf "Options: --tui-mode\\n"\n' > "$dir/fakebin/pi"
+  chmod +x "$dir/fakebin/pi"
+  mkdir -p "$dir/home/config"
+  printf '%s\n' '# hide writes' 'mcp__srv__writeTool' 'mcp__srv__adminTool' > "$dir/home/config/crew-exclude-tools"
+  out=$(run_control "$dir" "$id" relaunch --note "keep exclusions"); rc=$?
+  expect_code 0 "$rc" "a Pi relaunch with exclusions should succeed"$'\n'"$out"
+  assert_contains "$(cat "$dir/fake/literal")" "--exclude-tools 'mcp__srv__writeTool,mcp__srv__adminTool'" \
+    "the relaunched Pi worker must keep the home's tool exclusions"
+  rm "$dir/home/config/crew-exclude-tools"
+  : > "$dir/fake/literal"
+  printf pi > "$dir/fake/command"
+  out=$(run_control "$dir" "$id" relaunch --note "exclusions removed"); rc=$?
+  expect_code 0 "$rc" "a Pi relaunch after the file is removed should succeed"$'\n'"$out"
+  assert_not_contains "$(cat "$dir/fake/literal")" "--exclude-tools" \
+    "a relaunch without the file must launch with no exclusions"
+  pass "fm-control relaunch: a Pi replacement keeps the home's tool exclusions"
+}
+
+test_exclude_tools_refusals_happen_before_the_agent_stops() {
+  local dir out rc id=rl-excl-refuse
+  dir=$(new_case excl-refuse "$id")
+  add_ship_task "$dir" "$id" pi
+  printf pi > "$dir/fake/command"
+  printf pi > "$dir/fake/becomes"
+  printf '#!/usr/bin/env bash\nprintf "Options: --tui-mode\\n"\n' > "$dir/fakebin/pi"
+  chmod +x "$dir/fakebin/pi"
+  mkdir -p "$dir/home/config"
+  printf '%s\n' 'two words' > "$dir/home/config/crew-exclude-tools"
+  out=$(run_control "$dir" "$id" relaunch --note "bad list"); rc=$?
+  expect_code 1 "$rc" "a malformed exclusion list must refuse the relaunch"
+  assert_contains "$out" "config/crew-exclude-tools has a malformed entry" "refusal must name the entry"
+  [ "$(cat "$dir/fake/command")" = pi ] || fail "a malformed exclusion list stopped the running agent"
+  [ ! -s "$dir/fake/literal" ] || fail "a refused relaunch sent lifecycle input"
+  printf '%s\n' 'mcp__srv__writeTool' > "$dir/home/config/crew-exclude-tools"
+  out=$(run_control "$dir" "$id" relaunch --harness codex --note "switch runtime"); rc=$?
+  expect_code 1 "$rc" "relaunching onto a runtime that cannot hide tools must refuse"
+  assert_contains "$out" "config/crew-exclude-tools" "refusal must name the config file"
+  [ "$(cat "$dir/fake/command")" = pi ] || fail "an unhonorable exclusion list stopped the running agent"
+  [ ! -s "$dir/fake/literal" ] || fail "a refused relaunch sent lifecycle input"
+  pass "fm-control relaunch: exclusion-list refusals happen before the running agent stops"
+}
+
 test_explicit_model_wins_over_the_recorded_one() {
   local dir out rc
   dir=$(new_case explicit rl7)
@@ -1148,7 +1198,7 @@ test_promoted_scout_relaunch_receives_the_current_delivery_contract() {
       local-only)
         rule="1. Never push to any remote and never open a PR. Work only on your \`fm/$id\` branch; firstmate handles the merge into local \`main\`." ;;
       *)
-        rule='1. Never push to the default branch. Never merge a PR.' ;;
+        rule="1. Never push to the default branch. Never merge a PR." ;;
     esac
     assert_grep "$rule" "$launch" \
       "$mode: the replacement launch did not receive the current ship push and merge safety rule"
@@ -1627,6 +1677,7 @@ test_concurrent_relaunch_is_refused() {
     i=$((i + 1))
   done
   [ -e "$lock" ] || { kill "$holder" 2>/dev/null; fail "could not stage a held control lock"; }
+  printf 'held\n' > "$dir/home/state/rl19.composer-dialog"
   out=$(run_control "$dir" rl19 relaunch --note "concurrent"); rc=$?
   kill "$holder" 2>/dev/null || true
   wait "$holder" 2>/dev/null || true
@@ -1635,6 +1686,8 @@ test_concurrent_relaunch_is_refused() {
     "the refusal should name the concurrent action"
   [ "$(cat "$dir/fake/command")" = claude ] \
     || fail "a refused concurrent relaunch must not stop the agent"
+  [ "$(cat "$dir/home/state/rl19.composer-dialog" 2>/dev/null)" = held ] \
+    || fail "a refused concurrent relaunch must not remove the lock holder's dialog file"
   pass "fm-control relaunch: two control actions on one task serialize instead of interleaving"
 }
 
@@ -2386,6 +2439,120 @@ test_relaunch_moves_a_drifted_item_back_in_flight() {
   pass "relaunch heals an item that drifted out of In flight while the task stayed live"
 }
 
+# --- relaunch and an already-armed PR poll ----------------------------------
+
+# bin/fm-pr-check.sh records pr= (and pr_head=) as the LAST lines of the task
+# record, and fm_pr_metadata_identity_parse refuses any other key appearing
+# after pr= so that a later writer cannot smuggle a different identity past the
+# armed watch. A relaunch rewrites that record, so it must not append its own
+# control_relaunch_tx= transaction marker after the identity block: doing so
+# made fm_pr_poll_artifacts_valid fail, which the watcher reports as an
+# unauthenticated check and which silently stops merge monitoring.
+#
+# The record is seeded exactly as bin/fm-pr-check.sh writes it - pr= appended
+# last - and the poll artifacts are published through the same
+# fm_pr_poll_prepare/fm_pr_poll_publish_prepared pair it uses.
+test_relaunch_keeps_an_armed_pr_poll_authenticating() {
+  local dir out rc url
+  dir=$(new_case pr-poll-relaunch rl80)
+  add_ship_task "$dir" rl80 claude
+  url='https://github.com/example/repo/pull/1'
+  printf 'pr=%s\npr_head=1111111111111111111111111111111111111111\n' "$url" \
+    >> "$dir/home/state/rl80.meta" \
+    || fail "could not seed the pr= identity for the relaunch-ordering test"
+  fm_pr_poll_prepare "$dir/home/state" rl80 github "$url" github.com example/repo 1 \
+    "$ROOT/bin/fm-pr-poll.sh" \
+    || fail "could not prepare the PR poll fixture for the relaunch-ordering test"
+  fm_pr_poll_publish_prepared \
+    || fail "could not publish the PR poll fixture for the relaunch-ordering test"
+  fm_pr_poll_artifacts_valid "$dir/home/state" rl80 "$ROOT/bin/fm-pr-poll.sh" \
+    || fail "the PR poll fixture did not authenticate before the relaunch"
+
+  out=$(run_control "$dir" rl80 relaunch --note "replace the agent"); rc=$?
+  expect_code 0 "$rc" "a relaunch of a task with an armed PR poll should succeed"$'\n'"$out"
+
+  fm_pr_poll_artifacts_valid "$dir/home/state" rl80 "$ROOT/bin/fm-pr-poll.sh" \
+    || fail "the relaunch invalidated the armed PR poll, so a real merge would notify nobody"
+  [ "$(grep -n '^control_relaunch_tx=' "$dir/home/state/rl80.meta" | tail -1 | cut -d: -f1)" \
+    -lt "$(grep -n '^pr=' "$dir/home/state/rl80.meta" | tail -1 | cut -d: -f1)" ] \
+    || fail "control_relaunch_tx= must stay before the pr= identity block"
+  [ "$(grep -c '^pr=' "$dir/home/state/rl80.meta")" = 1 ] \
+    || fail "the relaunch must preserve exactly one pr= identity"
+  pass "a relaunch keeps an already-armed PR poll authenticating"
+}
+
+# A task with no PR registered must be unaffected: no identity block is
+# invented, no poll artifact appears, and the relaunch still succeeds.
+test_relaunch_leaves_a_task_without_a_pr_unchanged() {
+  local dir out rc
+  dir=$(new_case no-pr-relaunch rl81)
+  add_ship_task "$dir" rl81 claude
+  [ ! -e "$dir/home/state/rl81.pr-poll" ] || fail "the fixture must start with no PR poll"
+
+  out=$(run_control "$dir" rl81 relaunch --note "replace the agent"); rc=$?
+  expect_code 0 "$rc" "a relaunch of a task with no PR should still succeed"$'\n'"$out"
+  assert_no_grep '^pr=' "$dir/home/state/rl81.meta" \
+    "a relaunch must not invent a PR identity for a task that has none"
+  [ ! -e "$dir/home/state/rl81.pr-poll" ] \
+    || fail "a relaunch must not create PR poll artifacts for a task with no PR"
+  [ ! -e "$dir/home/state/rl81.check.sh" ] \
+    || fail "a relaunch must not create a check for a task with no PR"
+  [ -n "$(meta_field "$dir" rl81 control_relaunch_tx)" ] \
+    || fail "the relaunch transaction marker should still be recorded"
+  pass "a relaunch leaves a task without a PR unchanged"
+}
+
+test_exit_and_relaunch_remove_the_dialog_file() {
+  local dir out rc
+  dir=$(new_case dialog-file-exit rl70)
+  add_ship_task "$dir" rl70 claude
+  out=$(run_control "$dir" rl70 exit); rc=$?
+  expect_code 0 "$rc" "exit should stop the agent"$'\n'"$out"
+  [ ! -e "$dir/home/state/rl70.composer-dialog" ] \
+    || fail "exit should remove the dialog file"
+
+  dir=$(new_case dialog-file-relaunch rl71)
+  add_ship_task "$dir" rl71 claude
+  out=$(run_control "$dir" rl71 relaunch --note "replace the agent"); rc=$?
+  expect_code 0 "$rc" "relaunch should replace the agent"$'\n'"$out"
+  [ ! -e "$dir/home/state/rl71.composer-dialog" ] \
+    || fail "relaunch should remove the dialog file"
+  pass "fm-control removes the dialog file after exit and after relaunch"
+}
+
+# The lock release removes paths at or under the control lock with rm, so a
+# recording rm sees the state directory at the moment of release without a
+# second overlapping command.
+test_exit_removes_the_dialog_file_before_releasing_the_lock() {
+  local dir out rc lock sink trace
+  dir=$(new_case dialog-file-order rl72)
+  add_ship_task "$dir" rl72 claude
+  lock="$dir/home/state/.control-rl72.lock"
+  sink="$dir/home/state/rl72.composer-dialog"
+  trace="$dir/fake/rm-trace"
+  cat > "$dir/fakebin/rm" <<SH
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  case "\$arg" in
+    "$lock"|"$lock"/*)
+      if [ -e "$sink" ]; then echo present; else echo absent; fi >> "$trace"
+      break
+      ;;
+  esac
+done
+exec "$(command -v rm)" "\$@"
+SH
+  chmod +x "$dir/fakebin/rm"
+  out=$(run_control "$dir" rl72 exit); rc=$?
+  expect_code 0 "$rc" "exit should stop the agent"$'\n'"$out"
+  [ ! -e "$lock" ] || fail "exit should release the control lock"
+  [ "$(tail -n 1 "$trace" 2>/dev/null)" = absent ] \
+    || fail "the dialog file must be gone when the control lock is released, got: $(cat "$trace" 2>/dev/null)"
+  pass "fm-control exit removes the dialog file before it releases the control lock"
+}
+
+test_exit_and_relaunch_remove_the_dialog_file
+test_exit_removes_the_dialog_file_before_releasing_the_lock
 test_same_harness_relaunch_keeps_identity_and_reuses_the_endpoint
 test_relaunch_refuses_before_exit_when_the_composer_holds_pending_text
 test_relaunch_refuses_before_exit_when_the_composer_state_is_unproven
@@ -2403,6 +2570,8 @@ test_same_harness_relaunch_keeps_the_profile_axes
 test_native_ultra_relaunch_preserves_profile_and_rejects_before_stop
 test_signed_out_worker_account_pin_refuses_before_stop
 test_worker_account_pin_follows_the_relaunch
+test_pi_exclude_tools_follow_the_relaunch
+test_exclude_tools_refusals_happen_before_the_agent_stops
 test_explicit_model_wins_over_the_recorded_one
 test_relaunch_onto_an_unverified_harness_is_refused
 test_prior_harness_turnend_registry_entry_is_cleared
@@ -2458,3 +2627,5 @@ test_herdr_reclaim_of_a_secondmate_names_its_own_owner
 test_herdr_rebind_failure_from_a_plain_shell_names_the_real_cause
 test_relaunch_reverifies_an_already_in_flight_item_instead_of_rewriting_it
 test_relaunch_moves_a_drifted_item_back_in_flight
+test_relaunch_keeps_an_armed_pr_poll_authenticating
+test_relaunch_leaves_a_task_without_a_pr_unchanged

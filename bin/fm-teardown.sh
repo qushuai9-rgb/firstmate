@@ -49,7 +49,9 @@
 # GitHub reports a PR head that contains the current local work, or its content is
 # already present in the up-to-date default branch. This recognizes the common
 # squash-merge-then-delete-branch flow, where the branch's own commits live nowhere
-# on a remote yet the change is fully in main.
+# on a remote yet the change is fully in main. A task whose meta records
+# base_branch= (bin/fm-spawn.sh) runs that content check against origin's copy of
+# its base branch instead of the default branch.
 # Squash merges collapse the branch's commits, so per-commit patch ids against main
 # no longer match, and a pipeline rebase can leave the local worktree diverged from
 # the PR head. A diverged copy is not treated as landed: path-set coverage, git
@@ -65,7 +67,8 @@
 # by itself causes a false refusal of landed work.
 # A gh lookup error falls back to the content check; if that is also inconclusive,
 # teardown refuses rather than risk discarding unlanded work.
-# Uncommitted changes are never landed.
+# Uncommitted changes are never landed; dirty refusals distinguish untracked-only
+# leftovers from tracked edits and list at most ten non-exempt untracked paths.
 # local-only projects additionally accept work merged into the local default
 # branch (firstmate performs that merge after configured approval) as a fallback
 # for the common case where there is no remote at all.
@@ -98,7 +101,10 @@
 # cleanup step, teardown verifies record exclusivity: no OTHER task record in
 # this home or any locally registered Firstmate home may name the same live path
 # in its worktree= or home=. One live path with two task records is the reuse
-# collision itself, whichever record is stale.
+# collision itself, whichever record is stale. The one exception is a slot whose
+# owner claim (below) names another task: this teardown is then records-only and
+# touches nothing under the slot, so the scan is skipped rather than stranding
+# the stale record and, with it, the claimant's own teardown.
 # That scan alone cannot prove THIS record is the current owner, because the task
 # that took the slot next may leave no record it can reach - its own worker may
 # have exited and its record been cleaned up, or it may live in a home this
@@ -278,6 +284,14 @@
 #     roots are unique per task and never
 #     shared, so this can never reach another task's or the primary's
 #     processes. Idempotent: nothing left to find is a silent no-op.
+#     This cleanup's own call chain is never a candidate: its own pid, every
+#     parent up to pid 1, and its own transient helpers (whose cwd is wherever
+#     the cleanup was started). An operator who starts a harness inside a task
+#     copy and then asks for that copy's cleanup therefore keeps it, and the
+#     process-group fallback refuses a whole group that holds one such pid,
+#     because `kill -- -<pgid>` reaches every member at once. When that chain
+#     cannot be established the reap skips every target, so the only failure
+#     mode is an incomplete reap reported for manual handling.
 #   Fix 3 - sweep abandoned remote job workers. A remote job worker started
 #     from a worktree's own bin/ outlives that worktree's removal without
 #     being reachable by Fix 2, because its working directory is wherever it
@@ -288,6 +302,12 @@
 #     root still exists, so the account's healthy LaunchAgent worker and every
 #     live remote secondmate worker are out of scope. Best effort: a sweep
 #     failure never blocks this teardown.
+# After Fix 1 and Fix 2, when config/pipeline-spend opts this home in, a ship
+# task whose local copy this teardown owns has its no-mistakes pipeline spend
+# recorded by bin/fm-pipeline-spend.sh, which owns the attribution and the
+# ledger. It runs before the task branch it attributes runs by is deleted and
+# before state/<id>.meta is removed, and is best effort: a failure warns and
+# never blocks cleanup.
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -357,6 +377,8 @@ unset _teardown_source
 . "$SCRIPT_DIR/fm-lock-lib.sh"
 # shellcheck source=bin/fm-classify-lib.sh
 . "$SCRIPT_DIR/fm-classify-lib.sh"
+# shellcheck source=bin/fm-watch-key-lib.sh
+. "$SCRIPT_DIR/fm-watch-key-lib.sh"
 # shellcheck source=bin/fm-gate-refuse-lib.sh
 . "$SCRIPT_DIR/fm-gate-refuse-lib.sh"
 # shellcheck source=bin/fm-pr-lib.sh
@@ -1154,6 +1176,7 @@ elif [ "$TREEHOUSE_SLOT_LOCK_REQUIRED" = 1 ]; then
 fi
 MODE=$(grep '^mode=' "$META" | cut -d= -f2- || true)
 [ -n "$MODE" ] || MODE=no-mistakes
+BASE_BRANCH=$(grep '^base_branch=' "$META" | cut -d= -f2- || true)
 
 # A record accepted as a legacy incarnation (no spawn_gen, and either
 # --legacy-record given or the record is windowless) may be torn down only
@@ -1522,6 +1545,76 @@ $unpushed
 EOF
 }
 
+# The merge fact a completion record may state, read from the forge in THIS run.
+# tasks-axi renders any closed row carrying a `pr` link as "merged", so recording
+# that link is a claim that the pull request merged; it therefore may not be
+# derived from the recorded pr= line, from an earlier read, or from the link's
+# presence. Only a GitHub or Forgejo pull request reaches the row as that link -
+# a GitLab merge request or a Gerrit change is already recorded as a note, which
+# claims no merge - so only those two forges are read here.
+# Sets FM_TEARDOWN_PR_MERGE to merged, unmerged, or unreadable, and
+# FM_TEARDOWN_PR_MERGE_DETAIL to the one-line reason a note states when the merge
+# is not confirmed. Every unreadable outcome - no forge client, an unreachable
+# forge, an incomplete record - stays unconfirmed rather than falling back to
+# "merged".
+FM_TEARDOWN_PR_MERGE=
+FM_TEARDOWN_PR_MERGE_DETAIL=
+pr_merge_fact() {  # <recorded-pr-url>
+  local url=$1 view state remainder merged_at resolved_url
+  FM_TEARDOWN_PR_MERGE=unreadable
+  FM_TEARDOWN_PR_MERGE_DETAIL="its pull request state could not be read"
+  [ -n "$url" ] || { FM_TEARDOWN_PR_MERGE_DETAIL="no pull request was recorded"; return 0; }
+  fm_pr_url_parse "$url" || return 0
+  case "$FM_PR_PROVIDER" in
+    forgejo)
+      fm_pr_forgejo_read_record "$FM_PR_HOST" "$FM_PR_PATH" "$FM_PR_NUMBER" || return 0
+      if [ "$FM_PR_RECORD_MERGED" = true ]; then
+        FM_TEARDOWN_PR_MERGE=merged
+        FM_TEARDOWN_PR_MERGE_DETAIL=
+        return 0
+      fi
+      FM_TEARDOWN_PR_MERGE=unmerged
+      case "$FM_PR_RECORD_STATE" in
+        closed|CLOSED) FM_TEARDOWN_PR_MERGE_DETAIL="it was closed without being merged" ;;
+        *) FM_TEARDOWN_PR_MERGE_DETAIL="it was still open when this finished" ;;
+      esac
+      return 0
+      ;;
+    github) ;;
+    *)
+      FM_TEARDOWN_PR_MERGE_DETAIL="its change has no merge state this script reads"
+      return 0
+      ;;
+  esac
+  # The state and merge time travel together because the merge time is what
+  # distinguishes "merged" from a state string alone; a MERGED state with no
+  # merge time is an incomplete record, not a confirmation.
+  view=$(cd "$WT" && gh pr view "$url" --json state,mergedAt,url -q '.state + "\t" + (.mergedAt // "") + "\t" + .url' 2>/dev/null) || return 0
+  state=${view%%$'\t'*}
+  remainder=${view#*$'\t'}
+  [ "$state" != "$view" ] || return 0
+  merged_at=${remainder%%$'\t'*}
+  resolved_url=${remainder#*$'\t'}
+  [ "$merged_at" != "$remainder" ] || return 0
+  [ -n "$resolved_url" ] || return 0
+  case "$state" in
+    MERGED|merged)
+      [ -n "$merged_at" ] || return 0
+      FM_TEARDOWN_PR_MERGE=merged
+      FM_TEARDOWN_PR_MERGE_DETAIL=
+      ;;
+    OPEN|open)
+      FM_TEARDOWN_PR_MERGE=unmerged
+      FM_TEARDOWN_PR_MERGE_DETAIL="it was still open when this finished"
+      ;;
+    CLOSED|closed)
+      FM_TEARDOWN_PR_MERGE=unmerged
+      FM_TEARDOWN_PR_MERGE_DETAIL="it was closed without being merged"
+      ;;
+    *) return 0 ;;
+  esac
+}
+
 # Is the worktree's PR merged for local work contained in that PR? Resolves the
 # PR from the recorded pr= URL first, then from the branch name, and asks GitHub
 # for both the PR state and head. Returns non-zero when the PR is not merged, the
@@ -1570,8 +1663,8 @@ pr_is_merged() {
 # "added". Returns non-zero when inconclusive (no default ref, or a merge conflict),
 # so the caller refuses rather than guesses.
 content_in_default() {
-  local name ref default_tree merged_tree
-  name=$(default_branch) || return 1
+  local name=${BASE_BRANCH:-} ref default_tree merged_tree
+  [ -n "$name" ] || name=$(default_branch) || return 1
   if git -C "$WT" remote get-url origin >/dev/null 2>&1; then
     git -C "$WT" fetch --quiet origin "+refs/heads/$name:refs/remotes/origin/$name" >/dev/null 2>&1 || return 1
     ref="refs/remotes/origin/$name"
@@ -1601,6 +1694,14 @@ work_is_landed() {
 # The completion links this teardown already holds locally. A scout's
 # deliverable is its report, a local-only ship lands on local main, and every
 # other ship carries the PR recorded on its own record.
+#
+# A transition carrying `pr` is read back by tasks-axi as the verdict "merged",
+# so the link is passed only when pr_merge_fact read that merge from the forge in
+# this run; otherwise the same link goes into the note, which keeps the delivery
+# visible and the verb honest - the row reads "done" and says what is still
+# awaited (backlog_pr_completion_args owns which shapes that applies to). This
+# holds for the captain-held retention as well as the close, because a retained
+# row's `pr` link is what the captain's later answer closes as merged.
 BACKLOG_DONE_ARGS=()
 backlog_done_args() {
   local data_relative
@@ -1614,10 +1715,58 @@ backlog_done_args() {
       if [ "$MODE" = local-only ]; then
         BACKLOG_DONE_ARGS=(--note "local main")
       elif [ -n "$PR_URL" ]; then
-        BACKLOG_DONE_ARGS=(--pr "$PR_URL")
+        backlog_pr_completion_args "$PR_URL"
       fi
       ;;
   esac
+}
+
+# The completion link for a ship whose record carries a PR, on either transition
+# that replaces this task's record. A transition carrying `pr` is read back by
+# tasks-axi as the verdict "merged", and tasks-axi's own classifier is the one
+# that prints it: it accepts pull-request links this script's stricter parser
+# refuses (a repeated hyphen in the owner, for instance) and renders those as
+# merged too. So the `pr` shape is reserved for a merge this run read from the
+# forge, plus the change shapes the transition itself turns into a note (a GitLab
+# merge request or Gerrit change). Any other URL is recorded as a note, which
+# keeps the URL and claims no merge; a value that is not a URL at all keeps the
+# `pr` shape so the close is refused instead of silently losing the link (the
+# pending-close validator owns that refusal).
+backlog_pr_completion_args() {  # <pr-url>
+  if fm_backlog_pr_note_label "$1" >/dev/null; then
+    # A GitLab merge request or Gerrit change is what the backlog transition
+    # itself turns into a note, so it makes no merge claim here.
+    BACKLOG_DONE_ARGS=(--pr "$1")
+    return 0
+  fi
+  if ! fm_pr_url_parse "$1"; then
+    # No second definition of "a link the renderer would print as merged" is
+    # written here: anything this script cannot positively read as a pull request
+    # is treated as unverified, so an unfamiliar URL shape can only cost a merge
+    # claim, never invent one. A value that is not a URL at all keeps the `pr`
+    # shape so the transition refuses the close instead of losing the link.
+    case "$1" in
+      https://*|http://*)
+        BACKLOG_DONE_ARGS=(--note "Delivered, merge not confirmed because its pull request state could not be read: $1. The link is a historical record whose merge was not verified in this run")
+        ;;
+      *) BACKLOG_DONE_ARGS=(--pr "$1") ;;
+    esac
+    return 0
+  fi
+  pr_merge_fact "$1"
+  if [ "$FM_TEARDOWN_PR_MERGE" = merged ]; then
+    BACKLOG_DONE_ARGS=(--pr "$1")
+    # The pending-close record carries this moment so that a replay can tell the
+    # merge this run read from a link written before that check existed, and the
+    # durable record carries it for a captain answer, which arrives after that
+    # pending-close record has been retired with the transition it recorded.
+    FM_BACKLOG_CLOSE_MERGE_VERIFIED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    if ! fm_backlog_merge_fact_write "$STATE" "$ID" "$1" "$FM_BACKLOG_CLOSE_MERGE_VERIFIED_AT"; then
+      echo "warning: could not record the merge $ID's pull request reports ($FM_BACKLOG_TRANSITION_ERROR); a captain answer to a retained row will record a completion instead of a merge" >&2
+    fi
+  else
+    BACKLOG_DONE_ARGS=(--note "Delivered, merge not confirmed because $FM_TEARDOWN_PR_MERGE_DETAIL: $1. The link is a historical record whose merge was not verified in this run")
+  fi
 }
 
 # Closing the backlog item is this script's own last act on the record, not a
@@ -1861,6 +2010,23 @@ teardown_treehouse_return() {
   return 1
 }
 
+report_worktree_dirt() {
+  # Use the same porcelain snapshot and exemptions as the refusal predicate.
+  printf '%s\n' "$1" | awk '
+    /^\?\? / { if (++untracked <= 10) paths = paths "  " substr($0, 4) "\n"; next }
+    NF { tracked = 1 }
+    END {
+      if (tracked) print "uncommitted changes present (includes tracked edits)"
+      else print "uncommitted changes present (untracked-only leftovers)"
+      if (untracked) {
+        print "untracked paths (up to 10):"
+        printf "%s", paths
+        if (untracked > 10) print "  ... additional untracked paths omitted"
+      }
+    }
+  ' >&2
+}
+
 validate_worktree_teardown_safety() {
   local dirty_raw dirty unpushed_raw unpushed DEFAULT unmerged_raw unmerged branch
   [ -d "$WT" ] || return 0
@@ -1877,7 +2043,7 @@ validate_worktree_teardown_safety() {
     echo "Restore the git index state, or get the captain's explicit OK to discard, then --force." >&2
     return 1
   fi
-  dirty=$(printf '%s\n' "$dirty_raw" | grep -vE '^\?\? (\.claude/|\.fm-(grok|kimi)-turnend$)' | head -1 || true)
+  dirty=$(printf '%s\n' "$dirty_raw" | grep -vE '^\?\? (\.claude/|\.fm-(grok|kimi)-turnend$)' || true)
 
   if ! unpushed_raw=$(git -C "$WT" log --oneline HEAD --not --remotes -- 2>/dev/null); then
     if worktree_safety_blocked_by_lock "commits not on a remote"; then
@@ -1902,14 +2068,14 @@ validate_worktree_teardown_safety() {
     unmerged=$(printf '%s\n' "$unmerged_raw" | head -5)
     if [ -n "$dirty" ] || [ -n "$unmerged" ]; then
       echo "REFUSED: local-only worktree $WT has work not yet merged into $DEFAULT and not on any remote." >&2
-      [ -n "$dirty" ] && echo "uncommitted changes present" >&2
+      [ -n "$dirty" ] && report_worktree_dirt "$dirty"
       [ -n "$unmerged" ] && printf 'commits not yet on %s:\n%s\n' "$DEFAULT" "$unmerged" >&2
       echo "Merge the branch into local $DEFAULT first (bin/fm-merge-local.sh after the captain approves), or push to a fork/remote, or get the captain's explicit OK to discard, then --force." >&2
       return 1
     fi
   elif [ -n "$dirty" ]; then
     echo "REFUSED: worktree $WT has uncommitted changes." >&2
-    echo "uncommitted changes present" >&2
+    report_worktree_dirt "$dirty"
     echo "Commit them (or get the captain's explicit OK to discard, then --force)." >&2
     return 1
   elif [ -n "$unpushed" ]; then
@@ -2107,6 +2273,67 @@ task_pid_list_contains() {  # <pid-list> <pid>
   printf '%s\n' "$1" | grep -Fxq "$2"
 }
 
+# The pids this teardown must never signal: its own, and every parent up the
+# chain to pid 1. A caller whose working directory sits under the root being
+# cleaned - an operator's agent started inside a task copy, then asking for that
+# copy's cleanup - is selected by the cwd scan exactly like a leaked process, so
+# signalling it would kill the call chain requesting the cleanup. A walk that
+# cannot be completed leaves TASK_PROTECTED_FAILED set, which makes every
+# candidate count as protected: leaving a process behind is recoverable, and
+# killing the caller is not.
+task_collect_protected_pids() {  # sets TASK_PROTECTED_PIDS, TASK_PROTECTED_FAILED
+  local pid=$$ parent hops=0 pids
+  pids=$pid
+  while [ "$pid" -gt 1 ]; do
+    if [ "$hops" -ge 256 ]; then
+      TASK_PROTECTED_PIDS=$pids
+      TASK_PROTECTED_FAILED=1
+      return 1
+    fi
+    parent=$(ps -o ppid= -p "$pid" 2>/dev/null) || parent=""
+    parent=$(printf '%s' "$parent" | tr -d '[:space:]')
+    case "$parent" in
+      ''|*[!0-9]*)
+        TASK_PROTECTED_PIDS=$pids
+        TASK_PROTECTED_FAILED=1
+        return 1
+        ;;
+    esac
+    [ "$parent" -gt 1 ] || break
+    [ "$parent" -ne "$pid" ] || break
+    pids="$pids
+$parent"
+    pid=$parent
+    hops=$((hops + 1))
+  done
+  TASK_PROTECTED_PIDS=$pids
+  TASK_PROTECTED_FAILED=
+  return 0
+}
+
+# An unknowable ancestry is treated as protected, so a failed walk can only ever
+# skip a target rather than signal one.
+task_pid_is_protected() {  # <pid>
+  [ -z "$TASK_PROTECTED_FAILED" ] || return 0
+  task_pid_list_contains "${TASK_PROTECTED_PIDS:-}" "$1"
+}
+
+# Every pid whose process group is <pgid>, from one bounded `ps` read. Failure
+# means the group could not be enumerated, so no caller signals a group it could
+# not inspect.
+task_pids_in_process_group() {  # <pgid>
+  local pgid=$1 out pid group
+  out=$(ps -eo pid=,pgid= 2>/dev/null) || return 1
+  [ -n "$out" ] || return 1
+  while read -r pid group; do
+    case "$pid$group" in ''|*[!0-9]*) continue ;; esac
+    [ "$group" != "$pgid" ] || printf '%s\n' "$pid"
+  done <<EOF
+$out
+EOF
+  return 0
+}
+
 task_pids_under_roots() {  # <dir>...
   TASK_PIDS=
   TASK_PIDS_FAILED_DIR=
@@ -2121,6 +2348,101 @@ task_pids_under_roots() {  # <dir>...
 $dir_pids"
   done
   TASK_PIDS=$(printf '%s\n' "$pids" | grep -E '^[0-9]+$' | sort -un || true)
+}
+
+# Every candidate in <pid>... that descends from this teardown: its own
+# transient helpers (the command substitutions, scans, and backend calls it
+# runs). Those carry the cwd this cleanup was started in, so a cleanup started
+# inside the copy it is cleaning selects them with the same scan that finds real
+# leaks, and reaping them makes the remaining-work recheck find fresh
+# replacements on every pass. One bounded ps snapshot plus an in-shell walk keeps
+# the cost independent of the ancestor chain; failure means a candidate could not
+# be placed, so the caller then skips it rather than signalling it.
+task_pids_descending_from_self() {  # <pid-list>
+  local out candidates
+  out=$(ps -eo pid=,ppid= 2>/dev/null) || return 1
+  [ -n "$out" ] || return 1
+  candidates=$(printf '%s' "$1" | tr '\n' ' ')
+  printf '%s\n' "$out" | awk -v self="$$" -v candidates="$candidates" '
+    NF >= 2 { parent[$1] = $2 }
+    END {
+      n = split(candidates, pid, /[[:space:]]+/)
+      for (i = 1; i <= n; i++) {
+        p = pid[i]
+        hops = 0
+        while (hops < 512) {
+          p = parent[p]
+          if (p == "") break
+          if (p == self) { print pid[i]; break }
+          hops++
+        }
+      }
+    }'
+}
+
+# task_pids_under_roots, minus every pid this cleanup must not signal. Filtering
+# here rather than at the kill sites keeps a spared survivor out of the whole
+# reap loop: it is never tracked, never retried, and never turns the post-reap
+# remainder check into a refusal that would abort the cleanup it just asked for.
+task_reapable_pids_under_roots() {  # <dir>...
+  local pid pids skipped descendants
+  task_pids_under_roots "$@" || return 1
+  descendants=
+  if [ -n "$TASK_PIDS" ]; then
+    if ! descendants=$(task_pids_descending_from_self "$TASK_PIDS"); then
+      descendants=$TASK_PIDS
+      if [ -z "${TASK_REAP_OWN_REPORTED:-}" ]; then
+        TASK_REAP_OWN_REPORTED=1
+        echo "teardown: cannot verify which processes this cleanup started itself for $ID; refusing to signal: $(printf '%s' "$TASK_PIDS" | tr '\n' ' ') (left in place for manual handling)" >&2
+      fi
+    fi
+  fi
+  pids=
+  skipped=
+  for pid in $TASK_PIDS; do
+    if task_pid_is_protected "$pid"; then
+      skipped="$skipped $pid"
+      continue
+    fi
+    task_pid_list_contains "$descendants" "$pid" && continue
+    pids="$pids
+$pid"
+  done
+  TASK_PIDS=$(printf '%s\n' "$pids" | grep -E '^[0-9]+$' | sort -un || true)
+  if [ -n "$skipped" ] && [ "$skipped" != "${TASK_PROTECTED_SKIPPED:-}" ]; then
+    TASK_PROTECTED_SKIPPED=$skipped
+    if [ -n "$TASK_PROTECTED_FAILED" ]; then
+      echo "teardown: cannot verify which processes are this cleanup's own ancestors for $ID; refusing to signal:$skipped (left in place for manual handling)" >&2
+    else
+      echo "teardown: refusing to signal protected ancestor process(es) for $ID:$skipped (they requested this cleanup; left in place for manual handling)" >&2
+    fi
+  fi
+}
+
+# Prints why process group <pgid> must not be signalled and returns 0 for that
+# refusal, or returns 1 when the group holds nothing this cleanup must spare.
+# The whole group is refused rather than filtered because `kill -- -<pgid>`
+# reaches every member at once, so a single protected member is enough.
+task_process_group_signal_refusal() {  # <pgid> <label>
+  local pgid=$1 label=$2 group_pids pid protected_pids=""
+  if [ -n "$TASK_PROTECTED_FAILED" ]; then
+    echo "teardown: cannot verify which processes are this cleanup's own ancestors for $ID; refusing to signal leaked $label process group $pgid" >&2
+    return 0
+  fi
+  if ! group_pids=$(task_pids_in_process_group "$pgid"); then
+    echo "teardown: cannot enumerate the members of leaked $label process group $pgid for $ID; refusing to signal it" >&2
+    return 0
+  fi
+  for pid in $group_pids; do
+    if task_pid_is_protected "$pid"; then
+      protected_pids="$protected_pids $pid"
+    fi
+  done
+  if [ -n "$protected_pids" ]; then
+    echo "teardown: refusing to signal leaked $label process group $pgid for $ID because it holds this cleanup's own ancestor process(es):$protected_pids (left in place for manual handling)" >&2
+    return 0
+  fi
+  return 1
 }
 
 reap_task_backend_process_group() {  # <label>
@@ -2152,6 +2474,10 @@ reap_task_backend_process_group() {  # <label>
     echo "warning: lsof is unavailable; refusing to signal teardown's own process group for $ID" >&2
     return 0
   fi
+  task_collect_protected_pids || true
+  if task_process_group_signal_refusal "$pgid" "$label"; then
+    return 0
+  fi
   task_process_identity_matches "$leader" "$leader_start" || return 0
   current_pgid=$(ps -o pgid= -p "$leader" 2>/dev/null) || current_pgid=""
   current_pgid=$(printf '%s' "$current_pgid" | tr -d '[:space:]')
@@ -2161,7 +2487,8 @@ reap_task_backend_process_group() {  # <label>
   sleep 1
   if task_process_identity_matches "$leader" "$leader_start" \
      && [ "$(ps -o pgid= -p "$leader" 2>/dev/null | tr -d '[:space:]')" = "$pgid" ] \
-     && kill -0 -- "-$pgid" 2>/dev/null; then
+     && kill -0 -- "-$pgid" 2>/dev/null \
+     && ! task_process_group_signal_refusal "$pgid" "$label"; then
     echo "teardown: force-killing leaked $label process group for $ID: $pgid" >&2
     kill -KILL -- "-$pgid" 2>/dev/null || true
   fi
@@ -2172,17 +2499,24 @@ reap_task_backend_process_group() {  # <label>
 # first, then KILL after a short grace period for anything still alive; a
 # process that exits on its own between the two passes is simply absent from
 # the recheck. A missing lsof uses the backend process-group fallback; an lsof
-# scan error refuses before destructive teardown.
+# scan error refuses before destructive teardown. This cleanup's own call chain
+# - its ancestry and its own transient helpers - is never a candidate (see
+# task_collect_protected_pids and task_pids_descending_from_self), so a caller
+# working inside the copy it is asking to clean survives, at the cost of an
+# incomplete reap reported for manual handling.
 reap_task_worktree_processes() {  # <label> <dir>...
   local label=$1 pids pid identity current_pids i pass=1 max_passes=3
   local -a tracked_pids tracked_identities remaining_pids remaining_identities
   shift
+  task_collect_protected_pids || true
+  TASK_PROTECTED_SKIPPED=
+  TASK_REAP_OWN_REPORTED=
   if ! command -v lsof >/dev/null 2>&1; then
     reap_task_backend_process_group "$label"
     return 0
   fi
   while [ "$pass" -le "$max_passes" ]; do
-    if ! task_pids_under_roots "$@"; then
+    if ! task_reapable_pids_under_roots "$@"; then
       echo "REFUSED: cannot determine leaked processes under ${TASK_PIDS_FAILED_DIR:-<missing>} for $ID (lsof failed); preserving the worktree/tasktmp for manual inspection or retry." >&2
       return 1
     fi
@@ -2193,7 +2527,7 @@ reap_task_worktree_processes() {  # <label> <dir>...
     while IFS= read -r pid; do
       [ -n "$pid" ] || continue
       if ! identity=$(task_process_identity "$pid"); then
-        if ! task_pids_under_roots "$@"; then
+        if ! task_reapable_pids_under_roots "$@"; then
           echo "REFUSED: cannot determine leaked processes under ${TASK_PIDS_FAILED_DIR:-<missing>} for $ID (lsof failed); preserving the worktree/tasktmp for manual inspection or retry." >&2
           return 1
         fi
@@ -2212,7 +2546,7 @@ EOF
       pass=$((pass + 1))
       continue
     fi
-    if ! task_pids_under_roots "$@"; then
+    if ! task_reapable_pids_under_roots "$@"; then
       echo "REFUSED: cannot determine leaked processes under ${TASK_PIDS_FAILED_DIR:-<missing>} for $ID (lsof failed); preserving the worktree/tasktmp for manual inspection or retry." >&2
       return 1
     fi
@@ -2222,12 +2556,13 @@ EOF
       pid=${tracked_pids[$i]}
       identity=${tracked_identities[$i]}
       if task_pid_list_contains "$current_pids" "$pid" \
-         && task_process_identity_matches "$pid" "$identity"; then
+         && task_process_identity_matches "$pid" "$identity" \
+         && ! task_pid_is_protected "$pid"; then
         kill -TERM "$pid" 2>/dev/null || true
       fi
     done
     sleep 1
-    if ! task_pids_under_roots "$@"; then
+    if ! task_reapable_pids_under_roots "$@"; then
       echo "REFUSED: cannot determine leaked processes under ${TASK_PIDS_FAILED_DIR:-<missing>} for $ID (lsof failed); preserving the worktree/tasktmp for manual inspection or retry." >&2
       return 1
     fi
@@ -2245,7 +2580,7 @@ EOF
     done
     if [ "${#remaining_pids[@]}" -gt 0 ]; then
       echo "teardown: force-killing leaked $label process(es) for $ID: ${remaining_pids[*]}" >&2
-      if ! task_pids_under_roots "$@"; then
+      if ! task_reapable_pids_under_roots "$@"; then
         echo "REFUSED: cannot determine leaked processes under ${TASK_PIDS_FAILED_DIR:-<missing>} for $ID (lsof failed); preserving the worktree/tasktmp for manual inspection or retry." >&2
         return 1
       fi
@@ -2254,20 +2589,29 @@ EOF
         pid=${remaining_pids[$i]}
         identity=${remaining_identities[$i]}
         if task_pid_list_contains "$current_pids" "$pid" \
-           && task_process_identity_matches "$pid" "$identity"; then
+           && task_process_identity_matches "$pid" "$identity" \
+           && ! task_pid_is_protected "$pid"; then
           kill -KILL "$pid" 2>/dev/null || true
         fi
       done
     fi
     pass=$((pass + 1))
   done
-  if ! task_pids_under_roots "$@"; then
+  if ! task_reapable_pids_under_roots "$@"; then
     echo "REFUSED: cannot determine leaked processes under ${TASK_PIDS_FAILED_DIR:-<missing>} for $ID (lsof failed); preserving the worktree/tasktmp for manual inspection or retry." >&2
     return 1
   fi
-  [ -z "$TASK_PIDS" ] && return 0
-  echo "REFUSED: leaked $label processes for $ID remain after $max_passes reap attempts; preserving the worktree/tasktmp for manual inspection or retry." >&2
-  return 1
+  # A scan can list a pid that was already gone when this pass read it - this
+  # cleanup's own scan helper among them, when the cleanup itself runs from
+  # inside the copy. Only a pid whose process identity is still readable is work
+  # that remains, so an exited pid is never reported as an unreapable leak.
+  for pid in $TASK_PIDS; do
+    if task_process_identity "$pid" >/dev/null 2>&1; then
+      echo "REFUSED: leaked $label processes for $ID remain after $max_passes reap attempts; preserving the worktree/tasktmp for manual inspection or retry." >&2
+      return 1
+    fi
+  done
+  return 0
 }
 
 require_orca_worktree_path_match() {
@@ -2307,56 +2651,27 @@ teardown_live_slot_path() {
   canonical_existing_dir "$WT"
 }
 
+# Every local Firstmate state directory whose records can name a pool slot this
+# task's slot might also be; bin/fm-wake-lib.sh's fm_local_firstmate_state_dirs
+# owns the walk and what it refuses.
 collect_local_firstmate_states() {
-  local record_state=$1 root home reg line child known existing i=0
-  local -a homes
-  TREEHOUSE_OWNER_STATES=("$record_state")
-  root=$(fm_firstmate_root_home "$FM_HOME") || {
-    echo "REFUSED: cannot resolve the root Firstmate home; nothing was changed" >&2
+  fm_local_firstmate_state_dirs "$1" || {
+    echo "REFUSED: $FM_LOCAL_FIRSTMATE_ERROR; nothing was changed" >&2
     return 1
   }
-  homes=("$root")
-  while [ "$i" -lt "${#homes[@]}" ]; do
-    home=${homes[$i]}
-    i=$((i + 1))
-    known=0
-    for existing in "${TREEHOUSE_OWNER_STATES[@]}"; do
-      [ "$existing" != "$home/state" ] || known=1
-    done
-    [ "$known" = 1 ] || TREEHOUSE_OWNER_STATES+=("$home/state")
-    reg="$home/data/secondmates.md"
-    [ ! -e "$reg" ] && [ ! -L "$reg" ] && continue
-    [ -f "$reg" ] && [ ! -L "$reg" ] || {
-      echo "REFUSED: local Firstmate registry is unsafe at $reg; nothing was changed" >&2
-      return 1
-    }
-    while IFS= read -r line || [ -n "$line" ]; do
-      case "$line" in
-        "- "*)
-          secondmate_registry_parse_line "$line" || {
-            echo "REFUSED: malformed local Firstmate registry entry in $reg; nothing was changed" >&2
-            return 1
-          }
-          [ "$SECONDMATE_REGISTRY_REMOTE" -eq 0 ] || continue
-          child=$(canonical_existing_dir "$SECONDMATE_REGISTRY_HOME") || {
-            echo "REFUSED: registered local Firstmate home is unavailable: $SECONDMATE_REGISTRY_HOME; nothing was changed" >&2
-            return 1
-          }
-          known=0
-          for existing in "${homes[@]}"; do
-            [ "$existing" != "$child" ] || known=1
-          done
-          [ "$known" = 1 ] || homes+=("$child")
-          ;;
-      esac
-    done < "$reg"
-  done
+  TREEHOUSE_OWNER_STATES=("${FM_LOCAL_FIRSTMATE_STATES[@]}")
 }
 
 require_exclusive_worktree_slot_record() {
   local record_meta=$1 record_id=$2 record_state=$3 worktree=$4
   local slot state_dir other other_id field other_path other_slot
   slot=$(canonical_existing_dir "$worktree") || return 0
+  # A slot whose owner claim names another task was reassigned, so this record's
+  # teardown is records-only and touches nothing under it; another record naming
+  # the slot is then no hazard, and refusing would strand this stale record and
+  # block the claimant's own teardown behind it.
+  fm_treehouse_slot_owner_state "$slot" "$record_id"
+  [ "$FM_TREEHOUSE_SLOT_OWNER" != other ] || return 0
   collect_local_firstmate_states "$record_state" || return 1
   for state_dir in "${TREEHOUSE_OWNER_STATES[@]}"; do
     for other in "$state_dir"/*.meta; do
@@ -2390,11 +2705,11 @@ require_exclusive_task_worktree_slot() {
 # Positive slot ownership, read from the claim the task that took the slot wrote
 # into the slot itself (bin/fm-wake-lib.sh owns the claim and its states).
 #
-# The record scan above proves that no OTHER task record names this slot. It
-# cannot prove that THIS record is not the stale one, because the task that took
-# the slot next may leave no record this scan can reach: its own worker may have
-# exited and its record been cleaned up, or it may belong to a home this machine
-# does not register. The claim closes that gap from the other side - it names the
+# For a slot this task still claims, or one with no claim, the record scan above
+# proves that no OTHER task record names it. It cannot prove that THIS record is
+# not the stale one, because the task that took the slot next may leave no record
+# this scan can reach: its own worker may have exited and its record been cleaned
+# up, or it may belong to a home this machine does not register. The claim closes that gap from the other side - it names the
 # task that actually took the slot, and it is written under the same project lock
 # that allocates it - so a claim naming another task is proof the slot was
 # reassigned after this record was written.
@@ -3192,6 +3507,140 @@ endpoint_close_refusal() {  # <subject> <backend> <target> <honors-force>
   return 1
 }
 
+# teardown_retire_window_timer_markers: remove the watcher's per-window timer
+# family for THIS task's recorded endpoint.
+#
+# Those markers are keyed by the endpoint, not by the task id, so every other
+# cleanup list in this script misses them entirely: state/.hash-, .count-,
+# .stale-, .stale-since-, .wedge-escalations-, and their siblings accumulated one
+# set per retired window with nothing ever removing one (measured 240 families,
+# oldest three months). The cost is not disk: a leftover .stale-since- plus
+# .wedge-escalations- pair is a live wedge episode with no window behind it, and
+# the watcher keeps ageing its escalation counter and re-alerting about work that
+# finished - observed as a task escalating to level 10 every 4-6 minutes for two
+# hours after its record, copy, and backlog row were already gone.
+#
+# The family list is bin/fm-watch-key-lib.sh's inventory, not a copy, so a family
+# added there is retired here without a second edit. Both key forms are removed:
+# the current v3 one and the pre-migration suffix an upgraded home still carries.
+#
+# A relaunch reuses the recorded endpoint (bin/fm-spawn.sh --relaunch), so the
+# current endpoint is the only window this record ever owned; a genuinely
+# different window means a different endpoint, which is a different record. A
+# record left behind by a relaunch that moved windows keeps its prior window in
+# state/<id>.control-relaunch.meta-prior - stale evidence bin/fm-backend.sh warns
+# an operator against trusting - so its window is read as well when, and only
+# when, that file still names this same task.
+#
+# Only a task's own window is touched: a marker keyed by any other endpoint may
+# belong to a live task, and erasing it would reset that worker's escalation
+# history and silence a genuine wedge. $T empty (a windowless legacy record)
+# removes nothing.
+#
+teardown_window_of_prior_record() {  # <path>
+  local prior=$1 owner window
+  [ -f "$prior" ] && [ ! -L "$prior" ] || return 0
+  owner=$(fm_meta_get "$prior" endpoint_task_id)
+  [ -n "$owner" ] || owner=$(fm_meta_get "$prior" task_id)
+  [ "$owner" = "$ID" ] || return 0
+  window=$(fm_backend_target_of_meta "$prior")
+  [ -n "$window" ] || window=$(fm_meta_get "$prior" window)
+  [ -n "$window" ] || return 0
+  printf '%s' "$window"
+}
+
+teardown_retire_window_timer_markers() {  # <state-dir> <window>
+  # The family inventory and the removal live in bin/fm-watch-key-lib.sh, which
+  # bin/fm-spawn.sh calls at the window-creation boundary for the same purpose.
+  window_marker_clear "$1" "$2"
+}
+
+# teardown_prune_orphan_window_timer_markers: retire per-window timer families
+# whose window no recorded task in this home owns any more.
+#
+# The per-task retirement above stops new leftovers; this drains the backlog a
+# home already carries, so an operator does not have to hand-delete a marked
+# family and risk the live ones. It runs under the home's task-set lock, which
+# serializes it against spawn's record publication: a window whose record has not
+# been published yet is invisible to the enumeration, so without that lock a
+# fresh task's markers could be judged orphaned and erased moments before its own
+# record landed.
+#
+# Scope is deliberately the LEGACY key form only. A v3 key IS attributable -
+# ownership of either form is decidable the same way, by comparing the key with
+# every recorded endpoint's key under that form - so this sweep's scope is a
+# choice about which population it drains, not a statement that v3 cannot be
+# judged. The legacy form is the one this sweep exists for: it already spells its
+# endpoint in its own filename, it is exactly the population nothing else can
+# ever prove dead because today's watcher never writes it again, and every
+# legacy family whose endpoint no live record names is unambiguous rubbish. A v3
+# family is retired by the per-task retirement above, which knows which endpoint
+# is finished. It is removed only when the endpoint encoded in the filename does
+# not resolve to any recorded endpoint, so a live task's migrated-away markers
+# are never touched.
+#
+# Ownership is decided by re-deriving each recorded endpoint's legacy form and
+# comparing it whole: a legacy key turns `:`, `/`, and `.` into underscores, so a
+# prefix match alone cannot say which endpoint a filename encodes.
+#
+# One task-keyed marker borrows a window family's prefix and is NOT a window
+# marker: .paused-overdue-<task-id> is retired with its task by
+# teardown_retire_status. It is skipped by name rather than by prefix so a future
+# window family with the same shape cannot ride in on the exemption.
+#
+teardown_prune_orphan_window_timer_markers() {  # <state-dir>
+  local state=$1 lock prefix family base candidate window owner killed=0
+  local -a recorded=()
+  [ -d "$state" ] && [ ! -L "$state" ] || return 0
+  # Contended means a spawn is mid-publication: skip the sweep entirely rather
+  # than wait. This is the last step of a teardown that has already closed the
+  # endpoint, returned the copy, and removed the record, so blocking it behind an
+  # unrelated task's spawn is a stall, not a safety property - and taking the lock
+  # away from that spawn and then releasing it would drop the holder's own claim.
+  lock=$(fm_task_set_lock_path "$state") || return 0
+  fm_lock_try_acquire "$lock" || {
+    echo "warning: $state's task set is locked by a concurrent spawn; leaving orphan window timers for a later teardown" >&2
+    return 0
+  }
+  # Every endpoint any recorded task in this home names. Read under the lock so a
+  # spawn publishing a record cannot race this into erasing its fresh markers.
+  for window in "$state"/*.meta; do
+    [ -f "$window" ] && [ ! -L "$window" ] || continue
+    candidate=$(fm_backend_target_of_meta "$window")
+    [ -n "$candidate" ] || continue
+    recorded+=("$candidate")
+  done
+  for family in "$state"/.*; do
+    [ -f "$family" ] && [ ! -L "$family" ] || continue
+    base=${family##*/}
+    base=${base#.}
+    # A current-form name carries its own key and is never a legacy candidate.
+    case "$base" in *-v3.*) continue ;; esac
+    # Task-keyed, not window-keyed (its owner retires it with the task).
+    case "$base" in paused-overdue-*) continue ;; esac
+    candidate=
+    while IFS= read -r prefix; do
+      [ -n "$prefix" ] || continue
+      case "$base" in "$prefix-"*) candidate=${base#"$prefix-"}; break ;; esac
+    done < <(window_marker_prefixes)
+    [ -n "$candidate" ] || continue
+    # A family whose encoded endpoint still maps to a recorded window belongs to
+    # a live task and stays. Any recorded endpoint whose legacy form equals the
+    # candidate is exactly that; a name that maps to none is unambiguously
+    # rubbish because no live window can ever write that form again.
+    owner=0
+    for window in "${recorded[@]+"${recorded[@]}"}"; do
+      [ "$(window_key_legacy "$window")" = "$candidate" ] || continue
+      owner=1
+      break
+    done
+    [ "$owner" -eq 0 ] || continue
+    rm -f -- "$family" && killed=$((killed + 1))
+  done
+  fm_lock_release "$lock"
+  [ "$killed" -eq 0 ] || echo "pruned $killed orphan window timer marker(s)"
+}
+
 cleanup_firstmate_home_children() {
   local home=$1 sub_state child_meta child_id child_t child_wt child_proj child_kind child_home child_backend child_orca_worktree_id child_return_rc child_busy_gen child_owner_rc
   sub_state="$home/state"
@@ -3295,6 +3744,9 @@ cleanup_firstmate_home_children() {
     status_retire_presentation_task "$sub_state" "$child_id" || return 1
     fm_wake_queue_prune_task "$sub_state" "$child_id" "$child_t" 2>/dev/null || true
     fm_backlog_atomic_transition remove "$sub_state/$child_id.meta" "task record" "$sub_state" || return 1
+    # The child's own per-window timer family, read from its record before the
+    # removal above and retired by the same shared inventory as its parent's.
+    teardown_retire_window_timer_markers "$sub_state" "$child_t" || return 1
     rm -f "$sub_state/$child_id.turn-ended" "$sub_state/$child_id.progress" \
       "$(fm_wake_signal_seen_path "$sub_state" "$sub_state/$child_id.turn-ended")" \
       "$sub_state/$child_id.pi-ext.ts" "$sub_state/$child_id.omp-ext.ts" \
@@ -3555,6 +4007,11 @@ if [ "$KIND" != secondmate ] && teardown_owns_worktree; then
 elif [ "$KIND" != secondmate ]; then
   reap_task_worktree_processes tasktmp "$TASK_TMP"
 fi
+if [ "$KIND" = ship ] && teardown_owns_worktree && [ -e "$CONFIG/pipeline-spend" ]; then
+  FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" FM_CONFIG_OVERRIDE="$CONFIG" \
+    "$SCRIPT_DIR/fm-pipeline-spend.sh" record "$ID" >/dev/null \
+    || echo "warning: could not record $ID's no-mistakes pipeline spend; cleanup continues" >&2
+fi
 
 # Fix 3 (see script header): sweep remote job workers abandoned by an already
 # pruned code root. Best effort - a sweep failure never blocks this teardown.
@@ -3767,6 +4224,10 @@ retire_busy_state "$STATE" "$ID" "$BUSY_GEN" || exit 1
 [ ! -e "$CONFIG/fleet-ledger" ] || FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-fleet-ledger.sh" cleaned_up "$ID" || true
 status_retire_presentation_task "$STATE" "$ID" || exit 1
 fm_wake_queue_prune_task "$STATE" "$ID" "$T" 2>/dev/null || true
+# Read the window a relaunch abandoned before the prior-record file is retired
+# with the rest of the relaunch journal below.
+TEARDOWN_PRIOR_WINDOW=$(teardown_window_of_prior_record "$STATE/$ID.control-relaunch.meta-prior") \
+  || TEARDOWN_PRIOR_WINDOW=
 rm -f "$STATE/$ID.turn-ended" "$STATE/$ID.progress" \
   "$(fm_wake_signal_seen_path "$STATE" "$STATE/$ID.turn-ended")" \
   "$STATE/$ID.pi-ext.ts" "$STATE/$ID.omp-ext.ts" "$STATE/$ID.grok-turnend-token" \
@@ -3777,6 +4238,15 @@ rm -f "$STATE/$ID.turn-ended" "$STATE/$ID.progress" \
   "$STATE/$ID.reconcile-nudged" "$STATE/$ID.gemini-settings.json" "$STATE/$ID.devin-config.json" \
   "$STATE/.$ID.branch-outcome-index" \
   "$STATE/.secondmate-relaunch-$ID" "$STATE/.secondmate-relaunch-bound-$ID"
+# The watcher's per-window timer family is keyed by the endpoint rather than this
+# task id, so it is retired by the shared inventory in bin/fm-watch-key-lib.sh
+# instead of by the filename list above. The prior-record window covers a relaunch
+# that moved the task to a new one: a leftover family from a finished window is a
+# live wedge episode with no window behind it, and the watcher keeps ageing its
+# escalation counter and re-alerting about work that is already gone.
+teardown_retire_window_timer_markers "$STATE" "$T" || exit 1
+[ -z "$TEARDOWN_PRIOR_WINDOW" ] || [ "$TEARDOWN_PRIOR_WINDOW" = "$T" ] \
+  || teardown_retire_window_timer_markers "$STATE" "$TEARDOWN_PRIOR_WINDOW" || exit 1
 # The steering inbox (bin/fm-task-inbox-lib.sh) is runtime state for the
 # retired endpoint; teardown only runs after landing is confirmed, so any
 # leftover unhandled steer here is moot rather than unlanded work.
@@ -3834,6 +4304,7 @@ if [ "$KIND" != scout ] && [ "$KIND" != secondmate ] && [ "$MODE" != local-only 
 fi
 # A secondmate retirement may remove the home containing an overridden control
 # state directory. Do not let the side-band refresh recreate that retired home.
+teardown_prune_orphan_window_timer_markers "$STATE" || true
 if [ -d "$STATE" ]; then
   "$SCRIPT_DIR/fm-home-summary-refresh.sh" --best-effort || true
 fi

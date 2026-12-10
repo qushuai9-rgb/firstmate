@@ -49,6 +49,10 @@
 # a UTC `Captain hold set:` timestamp in the task body: repeating an active
 # hold preserves the existing timestamp, while re-holding released work starts
 # a new lifecycle. A task already closed is refused rather than reopened.
+# `--origin` also records the origin on a `Captain hold origin:` body line, which
+# `complete` and `verify` check. The reason may hold parentheses and line breaks:
+# tasks-axi refuses them, so `hold` escapes them where it writes the reason and
+# readers decode them (bin/fm-hold-reason-lib.sh owns the encoding).
 # `--until` records the captain's own deferral date through `tasks-axi hold
 # --until`, so a "revisit later" answer is stored as a date instead of a live
 # card.
@@ -60,7 +64,13 @@
 # tasks-axi --archive-body). It closes a question with `tasks-axi done` - or,
 # with `--release`, lifts the hold with `tasks-axi unhold` so a captain-gated
 # WORK item resumes without closing - and restores resolution-first body
-# ordering. An exact retry also completes unfinished ordering normalization and
+# ordering. `--release` is attended-only: while the away-posture record exists
+# (state/.afk-contract, or the daemon flag state/.afk, read as away; a quiet
+# record is a present captain) it is refused before anything is written, so an
+# unattended supervisor cannot free held work with its own words and then steer
+# it; the captain releases the hold in an attended session. A closing answer
+# without `--release` is not gated by posture. An exact retry also completes
+# unfinished ordering normalization and
 # is idempotent only when its requested close mode
 # matches the newest record; a changed decision or a mode mismatch is rejected.
 # A re-held task may record a new answer on top. On a task already closed outside this script,
@@ -79,7 +89,9 @@
 # identically no matter which channel the answer arrived on. The key IS the
 # task id - no identity arithmetic. The optional fourth field selects the close:
 # empty or `done` completes the task, `release` lifts the hold so held work
-# resumes; anything else is skipped. A key that names no task, a task that is
+# resumes; anything else is skipped. A `release` line while the away-posture
+# record exists is reported as `refused:` under the same attended-only rule as
+# `answer --release` and feeds nothing. A key that names no task, a task that is
 # not held for the captain, or a task already closed is reported as `skipped:`
 # and feeds nothing. A replayed delivery whose answer digest and requested
 # close mode both match the newest record is reported `closed:` and is a no-op;
@@ -134,7 +146,10 @@
 # `--none` is an explicit semantic attestation that the just-reviewed surface
 # has no unresolved captain call, and is refused while the origin still has an
 # open keyed status decision. With a non-empty inventory, every listed task is
-# verified durable (actively captain-held, or closed with a recorded answer),
+# verified durable (captain-held, or carrying a recorded resolution),
+# is never the origin itself, and, when `hold --origin` recorded one, was held
+# for this origin; a hold with no recorded origin is accepted on durability
+# alone and named in the output,
 # the inventory is unioned idempotently into the metadata, and every still-open
 # keyed status decision is transferred to its durable owner with a
 # `captain-held [key=...]` status close naming the inventory. Later review
@@ -142,7 +157,8 @@
 # surviving report and tasks without recreating task state.
 # `verify` is read-only and is called by scout teardown, so teardown cannot
 # erase a source before this gate has succeeded: every recorded inventory
-# entry must still be durable and no keyed status decision may be open.
+# entry must still satisfy the same durability and origin checks as `complete`,
+# and no keyed status decision may be open.
 # Metadata compatibility: the attestation keeps the historical
 # `decisions_reviewed=1` and `decision_keys=` keys, and an inventory entry that
 # names no existing task resolves through the legacy `<origin>-decision-<entry>`
@@ -223,9 +239,15 @@ DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 # shellcheck source=bin/fm-wake-lib.sh
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/fm-wake-lib.sh"
+# shellcheck source=bin/fm-hold-reason-lib.sh
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR/fm-hold-reason-lib.sh"
 # shellcheck source=bin/fm-parent-channel-lib.sh
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/fm-parent-channel-lib.sh"
+# shellcheck source=bin/fm-afk-contract.sh
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR/fm-afk-contract.sh"
 
 PARENT_HOLD_PUBLISHED=0
 publish_parent_hold() {  # <task-id> <occurrence> <verb> <note>
@@ -252,6 +274,7 @@ captain_hold_cleanup() {
     fm_lock_release "$CAPTAIN_CONTROL_LOCK" || true
     CAPTAIN_CONTROL_LOCK_HELD=0
   fi
+  fm_afk_contract_lock_release || true
 }
 trap captain_hold_cleanup EXIT
 
@@ -400,19 +423,10 @@ show_field() {  # <show-output> <field>
 # libraries default it off and reject the whole value as "must be object or
 # array", so ask for it explicitly rather than inheriting the local default.
 decode_shown_value() {  # <shown-field>
-  local value=$1
-  case "$value" in
-    \"*\")
-      printf '%s' "$value" | perl -MJSON::PP -e '
-        local $/;
-        my $value = JSON::PP->new->utf8->allow_nonref->decode(<STDIN>);
-        binmode STDOUT, ":raw";
-        utf8::encode($value) if utf8::is_utf8($value);
-        print $value;
-      '
-      ;;
-    *) printf '%s' "$value" ;;
-  esac
+  # One `tasks-axi show` scalar decoder for the whole fleet:
+  # bin/fm-backlog-transition-lib.sh owns it, and this reads through it so the
+  # JSON-scalar handling cannot drift between the two callers.
+  fm_backlog_shown_value "$1"
 }
 
 # Decode show-encoded scalar fields and normalize the empty marker.
@@ -792,27 +806,106 @@ write_hold_set_stamp() {  # <task-id> <shown-body> <timestamp> <preserve-existin
   rm -f -- "$tmp"
 }
 
+# The origin a hold was recorded for lives in the held task's own body, on a
+# line of its own, so `complete` can tell a call held for this origin from one
+# held for another. Omitting --origin leaves any existing association intact.
+body_hold_origin() {  # <decoded-task-body>
+  printf '%s\n' "$1" | sed -n 's/^Captain hold origin: \(.*\)$/\1/p' | head -1
+}
+
+task_identity() {
+  local id=$1
+  if task_show "$id"; then
+    id=$(show_field_value "$TASK_SHOW_OUTPUT" id)
+    validate_slug backend-task-id "$id"
+  elif ! printf '%s\n' "$TASK_SHOW_OUTPUT" | grep -q '^code: NOT_FOUND$'; then
+    fail "could not resolve the backend identity of $id"
+  fi
+  printf '%s' "$id"
+}
+
+write_hold_origin() {  # <task-id> <shown-body> <origin-or-empty>
+  local id=$1 body=$2 origin=$3 stamp rest new_body tmp
+  body=$(decode_shown_value "$body") \
+    || fail "could not decode the existing body for $id"
+  stamp=$(printf '%s\n' "$body" | sed -n 1p)
+  [ -n "$(body_hold_set_timestamp "$body")" ] \
+    || fail "task $id lost its hold-set stamp before its origin was recorded"
+  rest=$(printf '%s\n' "$body" | sed 1d | awk '!/^Captain hold origin: /' \
+    | awk 'NF || started { started = 1; print }')
+  new_body=$stamp
+  if [ -n "$origin" ]; then
+    new_body=$(printf '%s\nCaptain hold origin: %s' "$stamp" "$origin")
+  fi
+  if [ -n "$rest" ]; then
+    new_body=$(printf '%s\n\n%s' "$new_body" "$rest")
+  fi
+  tmp=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-captain-hold-origin.XXXXXX") \
+    || fail "cannot stage the hold origin"
+  if ! printf '%s\n' "$new_body" > "$tmp"; then
+    rm -f -- "$tmp"
+    fail "cannot stage the hold origin for $id"
+  fi
+  if ! tasks_axi update "$id" --body-file "$tmp" >/dev/null; then
+    rm -f -- "$tmp"
+    fail "could not record the hold origin on $id"
+  fi
+  rm -f -- "$tmp"
+}
+
+refuse_self_inventory() {
+  local origin=$1 entry=$2 meta="$STATE/$1.meta"
+  if list_has_key "$(meta_value "$meta" decision_keys)" "$entry"; then
+    fail "origin $origin cannot be its own captain-call inventory entry; historical decision_keys in $meta still contains $entry; hold a separate captain task with --origin $origin, replace only $entry in the final decision_keys= line with that task id while preserving all other entries, then re-run complete $origin <task-id>"
+  fi
+  fail "origin $origin cannot be its own captain-call inventory entry; hold a separate captain task for the call and list that task"
+}
+
 # Resolve one entry and verify the row it names is durably captain-held. A
 # resolution failure that is not the read bound keeps resolve_entry's own
 # status - its stderr already named the entry; 124 means the backend never
 # answered, which is not the same as an unknown entry and must not be spent
-# as absence. On success prints "<id> <how>" so the caller can keep the
-# attestation evidence.
-verify_entry_durable() {  # <origin-or-empty> <entry>; prints "<id> <how>"
-  local origin=$1 entry=$2 resolved resolve_status=0
+# as absence. The result carries the attestation evidence and whether an
+# origin was recorded, so completion can disclose the legacy fallback.
+verify_entry_durable() {  # <origin-or-empty> <entry>; prints "<id> <how> <origin-state>"
+  local origin=$1 entry=$2 resolved resolve_status=0 id how stored origin_state=unrecorded origin_id stored_id
+  # The origin task is never its own captain-call inventory: it is the work the
+  # calls were found in, so accepting it would let a refused hold look recorded.
+  if [ -n "$origin" ] && [ "$origin" != "$BINDING_ANY" ] && [ "$entry" = "$origin" ]; then
+    refuse_self_inventory "$origin" "$entry"
+  fi
   resolved=$(resolve_entry "$origin" "$entry") || resolve_status=$?
   if [ "$resolve_status" -ne 0 ]; then
     [ "$resolve_status" -ne 124 ] \
       || fail "the backlog backend exceeded its read bound resolving $entry"
     exit "$resolve_status"
   fi
-  printf '%s\n' "$resolved"
-  verify_hold_durable "${resolved%% *}"
+  id=${resolved%% *}
+  how=${resolved##* }
+  verify_hold_durable "$id"
+  id=$(show_field_value "$TASK_SHOW_OUTPUT" id)
+  validate_slug backend-task-id "$id"
+  stored=$(body_hold_origin "$(decode_shown_value "$(show_field "$TASK_SHOW_OUTPUT" body)")")
+  origin_id=$origin
+  if [ -n "$origin" ] && [ "$origin" != "$BINDING_ANY" ]; then
+    origin_id=$(task_identity "$origin") || exit $?
+    [ "$id" != "$origin_id" ] || refuse_self_inventory "$origin" "$entry"
+  fi
+  if [ -n "$stored" ]; then
+    if [ -n "$origin" ] && [ "$origin" != "$BINDING_ANY" ]; then
+      stored_id=$(task_identity "$stored") || exit $?
+      if [ "$stored_id" != "$origin_id" ]; then
+        fail "captain-held task $id was held for origin $stored, not $origin; hold a task for $origin or list the right one"
+      fi
+    fi
+    origin_state=recorded
+  fi
+  printf '%s %s %s\n' "$id" "$how" "$origin_state"
 }
 
 command_hold() {
   local id=${1:-} title='' reason='' repo='' origin='' until='' show state existing_title body='' hold_kind hold_set occurrence
-  local existing_hold_kind='' existing_held='' preserve_hold_set=0
+  local existing_hold_kind='' existing_held='' preserve_hold_set=0 stored_reason previous_origin='' hold_status=0
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
   while [ "$#" -gt 0 ]; do
@@ -827,8 +920,9 @@ command_hold() {
     shift
   done
   validate_slug task-id "$id"
-  validate_one_line reason "$reason"
-  case "$reason" in *'('*|*')'*) fail "reason must not contain parentheses (tasks-axi hold contract)" ;; esac
+  [ -n "$reason" ] || fail "reason must not be empty"
+  # bin/fm-hold-reason-lib.sh owns the storage constraint and reversible encoding.
+  stored_reason=$(fm_hold_reason_encode "$reason") || fail "could not encode the hold reason"
   if [ -n "$origin" ]; then
     validate_slug origin-id "$origin"
   fi
@@ -889,12 +983,25 @@ command_hold() {
   task_show_or_fail "$id" "task $id disappeared while recording its hold-set stamp"
   [ -n "$(body_hold_set_timestamp "$(show_field_value "$show" body)")" ] \
     || fail "task $id did not retain its hold-set stamp"
+  if [ -n "$origin" ]; then
+    origin=$(task_identity "$origin") || exit $?
+    previous_origin=$(body_hold_origin "$(show_field_value "$show" body)")
+    write_hold_origin "$id" "$(show_field "$show" body)" "$origin" || exit $?
+  fi
   if [ -n "$until" ]; then
-    tasks_axi hold "$id" --reason "$reason" --kind captain --until "$until" >/dev/null \
-      || fail "could not hold task $id for the captain"
+    tasks_axi hold "$id" --reason "$stored_reason" --kind captain --until "$until" >/dev/null \
+      || hold_status=$?
   else
-    tasks_axi hold "$id" --reason "$reason" --kind captain >/dev/null \
-      || fail "could not hold task $id for the captain"
+    tasks_axi hold "$id" --reason "$stored_reason" --kind captain >/dev/null \
+      || hold_status=$?
+  fi
+  if [ "$hold_status" -ne 0 ]; then
+    # A refused re-hold must not associate the previous hold or answer with a
+    # new origin. Restore the old line verbatim, without resolving it again.
+    if [ -n "$origin" ]; then
+      write_hold_origin "$id" "$(show_field "$show" body)" "$previous_origin" || exit $?
+    fi
+    fail "could not hold task $id for the captain"
   fi
   task_show "$id" || fail "task $id disappeared while holding it"
   show=$TASK_SHOW_OUTPUT
@@ -945,9 +1052,19 @@ report_retained_artifact_failure() {  # <task-id> <marker-path>
     "$1" "$2" "${FM_BACKLOG_TRANSITION_ERROR:-no reason reported}" >&2
 }
 
+# The artifact a retained record owes the row it held. A `--pr` link is applied
+# as the close's own link only when some run verified that merge; a link no run
+# verified becomes a body note instead, so the answer keeps the delivery
+# traceable and never closes the row as a merge nobody read.
+#
+# The verified fact is read from the task's durable merge-verification record
+# first, because a retention that lands retires its pending-close record and the
+# answer then has nothing else to read. The pending-close record's own fact is
+# the fallback for an answer that arrives before that transition lands.
 apply_pending_retained_artifact() {  # <task-id>
   local id=$1 marker
   local -a args=()
+  RETAINED_CLOSE_ARGS=()
   marker=$(fm_backlog_close_marker_path "$STATE" "$id") || return 1
   [ -e "$marker" ] || [ -L "$marker" ] || return 0
   fm_backlog_close_marker_validate "$marker" "$DATA" "$id" "$STATE" \
@@ -955,21 +1072,163 @@ apply_pending_retained_artifact() {  # <task-id>
   [ "$FM_BACKLOG_CLOSE_VALIDATED_MODE" = retain ] || return 0
   args=("${FM_BACKLOG_CLOSE_VALIDATED_ARGS[@]+"${FM_BACKLOG_CLOSE_VALIDATED_ARGS[@]}"}")
   case "${args[0]-}" in
-    --pr|--report)
+    --pr)
+      # The durable fact is trusted only for the link this record names, so a fact
+      # left behind by an earlier cycle cannot close a later delivery as merged.
+      if fm_backlog_merge_fact_read "$STATE" "$id" \
+         && [ "$FM_BACKLOG_MERGE_FACT_URL" = "${args[1]-}" ]; then
+        RETAINED_CLOSE_ARGS=(--pr "$FM_BACKLOG_MERGE_FACT_URL")
+        return 0
+      fi
+      if [ -n "$FM_BACKLOG_CLOSE_VALIDATED_MERGE_VERIFIED_AT" ] \
+         && fm_backlog_row_artifact_supported "$id" --pr "${args[1]-}"; then
+        RETAINED_CLOSE_ARGS=(--pr "${args[1]}")
+        return 0
+      fi
+      if label=$(fm_backlog_pr_note_label "${args[1]-}"); then
+        # A GitLab merge request or Gerrit change never was a pull-request merge
+        # link, so its own label stays the note this answer records. Any earlier
+        # pull-request link on the row is downgraded by close_answered below.
+        RETAINED_CLOSE_ARGS=(--note "$label ${args[1]}")
+        return 0
+      fi
+      fm_backlog_pr_link_downgrade "$DATA" "$id" \
+        "the recorded retention did not verify the merge" "${args[1]-}" || return 1
+      RETAINED_CLOSE_ARGS=(--note "$FM_BACKLOG_DOWNGRADE_NOTE")
+      ;;
+    --report)
       fm_backlog_row_artifact_supported "$id" "${args[@]}" || return 0
       fm_backlog_mutate "$DATA" update "$id" "${args[@]}" \
         || { report_retained_artifact_failure "$id" "$marker"; return 1; }
       ;;
+    --note)
+      # A retention that recorded its completion as a note - every unverified
+      # pull request does - owes that note to the close; dropping it here would
+      # lose the only copy of the delivery link.
+      fm_backlog_note_decode "${args[1]-}" >/dev/null \
+        || { report_retained_artifact_failure "$id" "$marker"; return 1; }
+      RETAINED_CLOSE_ARGS=(--note "$(fm_backlog_note_decode "${args[1]-}")")
+      ;;
   esac
 }
 
-close_answered() {  # <task-id> <release-0-or-1>
-  if [ "$2" = 1 ]; then
-    tasks_axi unhold "$1" >/dev/null
-  else
-    apply_pending_retained_artifact "$1" || return 1
-    tasks_axi "done" "$1" >/dev/null
+# A captain hold is released only in an attended session. The away daemon flag
+# (state/.afk, bin/fm-wake-lib.sh fm_afk_mode) and the posture record
+# (state/.afk-contract, bin/fm-afk-contract.sh mode) are both read: either one
+# reading away refuses, a quiet record is a present captain, and no record is
+# attended. The check runs before any write, so a refusal leaves the hold and
+# the body untouched.
+RELEASE_AWAY_REASON='the away-posture record exists, and a captain hold is released only by the captain in an attended session; retry --release after the return archives the record'
+release_attended() {
+  if [ -e "$STATE/.afk" ] && [ "$(fm_afk_mode "$STATE")" = away ]; then
+    return 1
   fi
+  ! fm_afk_contract_away_present "$STATE"
+}
+
+# Close a captain-held row on the captain's answer.
+#
+# The order below is the guarantee: the note that keeps an unverified delivery
+# link is written to the body first, the link leaves the title second, and the
+# row closes last. Each step is idempotent and the note is rebuilt from the body
+# when an interrupted earlier attempt already wrote it, so a failed or killed
+# close never costs the URL it is the only copy of.
+close_answered() {  # <task-id> <release-0-or-1>
+  local id=$1 note recorded='' pending_note=''
+  if [ "$2" = 1 ]; then
+    tasks_axi unhold "$id" >/dev/null
+    return
+  fi
+  apply_pending_retained_artifact "$id" || return 1
+  # A pending close may carry a delivery note for the work the captain is
+  # answering about while the row still holds a merge an earlier run verified. The
+  # fact decides how the row closes, but it may not swallow that note: the
+  # delivery the captain is answering about would vanish from the ledger.
+  pending_note=''
+  if [ "${RETAINED_CLOSE_ARGS[0]-}" = --note ]; then
+    pending_note=${RETAINED_CLOSE_ARGS[1]-}
+  fi
+  # Without a pending-close record, the task's durable merge-verification record
+  # is what tells this answer that a run read the merge; a retention that landed
+  # keeps the row's structured link and leaves that record behind for exactly
+  # this moment.
+  if [ "${RETAINED_CLOSE_ARGS[0]-}" != --pr ] \
+     && fm_backlog_merge_fact_read "$STATE" "$id" \
+     && fm_backlog_row_carries_pr_link "$DATA" "$id" "$FM_BACKLOG_MERGE_FACT_URL"; then
+    # The fact counts only while the row still shows that exact link: a fact from
+    # an earlier cycle, or one whose link the row no longer carries, is not
+    # evidence for this delivery.
+    RETAINED_CLOSE_ARGS=(--pr "$FM_BACKLOG_MERGE_FACT_URL")
+  fi
+  if [ "${RETAINED_CLOSE_ARGS[0]-}" = --pr ]; then
+    # The close boundary keeps the verified link and takes any other one off the
+    # title into a body note, so the closed row renders merged only for the PR a
+    # run verified. A pending delivery note is written before that close, which is
+    # the order this function documents: a note that cannot be recorded leaves the
+    # row open for the retry instead of closing over the loss.
+    if [ -n "$pending_note" ] && ! fm_backlog_note_describes_link "$pending_note" \
+         "${RETAINED_CLOSE_ARGS[1]}"; then
+      fm_backlog_row_title_body "$DATA" "$id" \
+        || { report_retained_artifact_failure "$id" "the answer's completion note"; return 1; }
+      case $'\n'"$FM_BACKLOG_ROW_BODY"$'\n' in
+        *$'\n'"$pending_note"$'\n'*|*'; '"$pending_note"$'\n'*) ;;
+        *$'\n'"Deliverable of the finished work: $pending_note"$'\n'*) ;;
+        *)
+          fm_backlog_body_append_line "$DATA" "$id" "$pending_note" \
+            || { report_retained_artifact_failure "$id" "the answer's completion note"; return 1; }
+          ;;
+      esac
+    fi
+    if ! fm_backlog_done "$DATA" "$id" --pr "${RETAINED_CLOSE_ARGS[1]}" >/dev/null; then
+      return 1
+    fi
+    fm_backlog_merge_fact_remove "$STATE" "$id"
+    return 0
+  fi
+  if [ "${RETAINED_CLOSE_ARGS[0]-}" = --note ]; then
+    recorded="${RETAINED_CLOSE_ARGS[1]-}"
+  fi
+  # An answer that read no merge cannot close the row as one: the link becomes a
+  # historical note, which keeps the URL and states that this run did not verify
+  # the merge. The note is computed without changing anything, so it is written
+  # before the title loses the link.
+  fm_backlog_pr_link_note "$DATA" "$id" "the answer read no merge" || return 1
+  note=$FM_BACKLOG_DOWNGRADE_NOTE
+  if [ -n "$note" ] && [ -z "$recorded" ]; then
+    recorded=$note
+  elif [ -n "$note" ] \
+       && ! fm_backlog_text_names_links "$recorded" "$FM_BACKLOG_DOWNGRADE_LINKS"; then
+    # The recorded note keeps a different link, or none, so this close records
+    # both - unless it already says this, which is what an interrupted earlier
+    # attempt leaves behind.
+    case $recorded in
+      *"$note"*) ;;
+      *) recorded="$recorded; $note" ;;
+    esac
+  fi
+  if [ -n "$recorded" ]; then
+    # The body may already carry this sentence as its own line, as the whole
+    # deliverable a retention recorded, or as the semicolon suffix that retention
+    # composes onto a longer deliverable. Only those exact shapes count: a
+    # sentence naming change /123 is not already recorded by one naming /1234,
+    # which a looser match would mistake for it.
+    fm_backlog_row_title_body "$DATA" "$id" \
+      || { report_retained_artifact_failure "$id" "the answer's completion note"; return 1; }
+    case $'\n'"$FM_BACKLOG_ROW_BODY"$'\n' in
+      *$'\n'"$recorded"$'\n'*|*'; '"$recorded"$'\n'*) ;;
+      *$'\n'"Deliverable of the finished work: $recorded"$'\n'*) ;;
+      *)
+        fm_backlog_body_append_line "$DATA" "$id" "$recorded" \
+          || { report_retained_artifact_failure "$id" "the answer's completion note"; return 1; }
+        ;;
+    esac
+  fi
+  fm_backlog_pr_title_strip "$DATA" "$id" || return 1
+  if ! tasks_axi "done" "$id" >/dev/null; then
+    return 1
+  fi
+  # The row is closed in the backlog, which is when the record has done its work.
+  fm_backlog_merge_fact_remove "$STATE" "$id"
 }
 
 remove_interrupted_answer_stamp() {  # <task-id>
@@ -1007,8 +1266,15 @@ command_answer() {
     shift
   done
   validate_slug task-id "$id"
+  if [ "$release" = 1 ] && ! release_attended; then
+    fail "task $id stays held: $RELEASE_AWAY_REASON"
+  fi
   load_decision "$decision_file"
   acquire_task_control_lock "$id"
+  if [ "$release" = 1 ]; then
+    fm_afk_contract_lock_hold "$STATE" || fail "task $id stays held: the away-posture record is locked"
+    release_attended || fail "task $id stays held: $RELEASE_AWAY_REASON"
+  fi
   require_tasks_axi
   task_show "$id" || fail "captain-held task $id is absent from this home's configured backlog (data directory $DATA)"
   show=$TASK_SHOW_OUTPUT
@@ -1258,6 +1524,11 @@ command_answers() {
         continue
         ;;
     esac
+    if [ "$release_flag" = --release ] && ! release_attended; then
+      printf 'refused: %s (%s)\n' "$key" "$RELEASE_AWAY_REASON"
+      skipped=$((skipped + 1))
+      continue
+    fi
     resolve_rc=0
     id=$(resolve_entry "$origin" "$key" 2>"$err") || resolve_rc=$?
     id=${id%% *}
@@ -1622,7 +1893,7 @@ reconcile_note() {
 
 command_complete() {
   local origin=${1:-} meta previous='' supplied='' keys='' entry key status_file open has_meta=0 transfer_rc transfers=() resolved
-  local resolved_how attested_by_prefix=''
+  local resolved_how attested_by_prefix='' origin_state unrecorded_origin=''
   [ "$#" -ge 2 ] || { usage >&2; exit 2; }
   validate_slug origin-id "$origin"
   shift
@@ -1654,8 +1925,13 @@ command_complete() {
     while IFS= read -r entry; do
       [ -n "$entry" ] || continue
       resolved=$(verify_entry_durable "$origin" "$entry") || exit $?
+      origin_state=${resolved##* }
+      resolved=${resolved% *}
       resolved_how=${resolved##* }
       resolved=${resolved%% *}
+      if [ "$origin_state" = unrecorded ]; then
+        unrecorded_origin="${unrecorded_origin}${unrecorded_origin:+ }$resolved"
+      fi
       if [ "$resolved_how" = migrated-prefix ]; then
         attested_by_prefix="${attested_by_prefix}${attested_by_prefix:+ }$entry=$resolved"
       fi
@@ -1697,8 +1973,9 @@ EOF
       fi
     fi
   fi
-  printf 'complete: %s captain-call inventory reviewed%s%s\n' "$origin" "${keys:+ ($keys)}" \
-    "${attested_by_prefix:+ [attested through the configured prefix: $attested_by_prefix]}"
+  printf 'complete: %s captain-call inventory reviewed%s%s%s\n' "$origin" "${keys:+ ($keys)}" \
+    "${attested_by_prefix:+ [attested through the configured prefix: $attested_by_prefix]}" \
+    "${unrecorded_origin:+ [no recorded origin on: $unrecorded_origin; not checked against $origin]}"
 }
 
 command_verify() {

@@ -53,6 +53,25 @@
 #   (w) index.lock mtime read failure                         -> lock kept, REFUSE
 #   (x) transient lock cleared after first failed return      -> retry ALLOW
 #   (y) persistent lock (never clears, not provably stale)    -> REFUSE loudly
+#
+# Nested repositories survive Treehouse's own `git clean -fd`:
+#   (z1) scout + nested clone + scratch file                 -> no untracked entries
+#   (z2) ship + nested clone, no --force                     -> REFUSE, bytes unchanged
+#   (z3) return leaves residue                               -> lost-slot warning, cleanup, exit 4
+#   (z3b) residue, then a later step refuses                 -> lost-slot warning still printed
+#   (z3c) forced secondmate + child scout nested clone       -> child copy returns clean
+#   (z3d) forced secondmate + child return leaves residue    -> warning, retirement completes, exit 4
+#   (z3e) return removes the copy                            -> cannot-verify warning, exit 4
+#   (z4) scout + ignored file                                -> ignored file survives
+#
+# A completion record may not claim a merge the forge did not report: tasks-axi
+# renders any closed row carrying a `pr` link as "merged", so teardown reads the
+# pull request's state and merge time itself and passes that link only on a
+# confirmed merge.
+#   (cm1) forge reports the PR still open                     -> done + pending note
+#   (cm2) forge reports the PR closed without merging          -> done + reason note
+#   (cm3) forge read fails (absent client, network, auth)      -> done + read-failure note
+#   (cm4) forge reports the merge                              -> merged, pr link kept
 set -u
 
 # shellcheck source=tests/lib.sh disable=SC1091
@@ -121,6 +140,9 @@ SH
   # plain text with no run id and no quoting - see the ledger fixtures below),
   # and `runs` appends its own invocation to FM_FAKE_NM_RUNS_LOG when set, so
   # a test can prove whether the ledger fallback ever engaged.
+  # The bare `axi` overview answers FM_FAKE_AXI_OVERVIEW verbatim (empty by
+  # default, so no repository resolves and the pipeline-spend record is
+  # written as unavailable).
   # This keeps every case hermetic - without it, `command -v no-mistakes`
   # would fall through to whatever real binary happens to be on the test
   # runner's own PATH. Tests exercising the run-abort path override
@@ -132,6 +154,8 @@ case "${1:-}" in
   axi)
     shift
     case "${1:-}" in
+      '')
+        printf '%s\n' "${FM_FAKE_AXI_OVERVIEW:-}" ;;
       status)
         shift
         run_id=""
@@ -188,13 +212,15 @@ SH
   printf '%s\n' "$case_dir"
 }
 
-# Write a meta file for the task. Args: case_dir mode kind
+# Write a meta file for the task. Args: case_dir mode kind [worktree] [window]
 write_meta() {
   local case_dir=$1 mode=$2 kind=$3
+  local wt=${4:-$case_dir/wt}
+  local window=${5:-firstmate:fm-task-x1}
   fm_write_meta "$case_dir/state/task-x1.meta" \
-    "window=firstmate:fm-task-x1" \
+    "window=$window" \
     "endpoint_task_id=task-x1" \
-    "worktree=$case_dir/wt" \
+    "worktree=$wt" \
     "project=$case_dir/project" \
     "kind=$kind" \
     "mode=$mode" \
@@ -265,6 +291,7 @@ case "\${1:-} \${2:-}" in
   "pr view")
     case " \$* " in
       *"state,headRefOid,url"*) printf '%s\t%s\t%s\n' 'MERGED' '$head' 'https://github.com/example/repo/pull/7' ; exit 0 ;;
+      *"state,mergedAt,url"*) printf '%s\t%s\t%s\n' 'MERGED' '2026-06-26T00:00:00Z' 'https://github.com/example/repo/pull/7' ; exit 0 ;;
       *"headRefOid"*) printf '%s\n' '$head' ; exit 0 ;;
     esac
     ;;
@@ -273,6 +300,58 @@ echo "error: pull request not found" >&2
 exit 1
 SH
   chmod +x "$case_dir/fakebin/gh-axi" "$case_dir/fakebin/gh"
+}
+
+# Override the forge reads so one pull request reports the merge fact a
+# completion record must state. bin/fm-teardown.sh reads state and merge time in
+# the run that closes the item; a state without a merge time is an incomplete
+# record, and an unreadable read is exercised by the default failing stubs.
+# Args: case_dir state merged-at
+add_gh_pr_merge_fact() {
+  local case_dir=$1 state=$2 merged_at=$3 url=https://github.com/example/repo/pull/7
+  cat > "$case_dir/fakebin/gh-axi" <<'SH'
+#!/usr/bin/env bash
+case "${1:-} ${2:-}" in
+  "pr list") printf '%s\n' "count: 0 (showing first 0)" "pull_requests[]: []" ; exit 0 ;;
+esac
+exit 0
+SH
+  cat > "$case_dir/fakebin/gh" <<SH
+#!/usr/bin/env bash
+case "\${1:-} \${2:-}" in
+  "pr view")
+    case " \$* " in
+      *"state,mergedAt,url"*) printf '%s\t%s\t%s\n' '$state' '$merged_at' '$url' ; exit 0 ;;
+    esac
+    ;;
+esac
+echo "error: pull request not found" >&2
+exit 1
+SH
+  chmod +x "$case_dir/fakebin/gh-axi" "$case_dir/fakebin/gh"
+}
+
+# The same fact for a Forgejo pull request, read through tea
+# (fm_pr_forgejo_read_record). A host without tea installed takes the
+# unreadable path instead, so a case that needs the merged verdict stubs it.
+# Args: case_dir number head
+add_tea_forgejo_merged_pr() {
+  local case_dir=$1 number=$2 head=$3
+  cat > "$case_dir/fakebin/tea" <<SH
+#!/usr/bin/env bash
+case "\$*" in
+  "login list --output json")
+    printf '%s\n' '[{"name":"forge","url":"https://forgejo.example.com"}]'
+    exit 0 ;;
+esac
+case "\${1:-} \${2:-}" in
+  "api --login")
+    printf '{"number":$number,"state":"closed","merged":true,"head":{"sha":"$head"}}\n'
+    exit 0 ;;
+esac
+exit 1
+SH
+  chmod +x "$case_dir/fakebin/tea"
 }
 
 # Squash-merged history whose pipeline rebased the branch onto a newer main that
@@ -632,6 +711,29 @@ run_teardown() {
     "$TEARDOWN" task-x1 "$@"
 }
 
+# Run teardown from a live shell whose OWN cwd is <dir>, so that shell is an
+# ancestor of the cleanup with its cwd under the root being cleaned - exactly
+# the shape of an operator asking for a cleanup from inside the copy itself.
+# The wrapper writes its post-teardown survival marker, which only happens when
+# the cleanup spared it. Args: <dir> <case-dir> [teardown arg...]
+run_teardown_from_dir() {
+  local dir=$1 case_dir=$2
+  shift 2
+  FM_ROOT_OVERRIDE="$ROOT" \
+  FM_STATE_OVERRIDE="$case_dir/state" \
+  FM_DATA_OVERRIDE="$case_dir/data" \
+  FM_CONFIG_OVERRIDE="$case_dir/config" \
+  FM_ANCESTOR_MARKER="$case_dir/ancestor-survived" \
+  PATH="$case_dir/fakebin:${FM_TEARDOWN_TEST_PATH:-$PATH}" \
+    bash -c 'cd "$1" || exit 9
+shift
+"$@"
+rc=$?
+printf "%s\n" "$rc" > "$FM_ANCESTOR_MARKER"
+exit "$rc"' \
+      _ "$dir" "$TEARDOWN" task-x1 "$@"
+}
+
 # Seed a real backlog carrying task-x1 as In flight, so a teardown in this case
 # has a row to close. Uses the real tasks-axi (the fixture's default fakebin has
 # no tasks-axi stub, so PATH resolves the installed one).
@@ -725,6 +827,593 @@ test_teardown_closes_the_backlog_item_itself() {
   printf '%s\n' "$out" | grep -F 'Run tasks-axi done' >/dev/null \
     && fail "teardown still asked a later turn to close the item it already closed: $out"
   pass "teardown closes its own backlog item before reporting success"
+}
+
+test_teardown_close_never_claims_a_merge_it_did_not_read() {
+  local case_dir out
+  # The merge fact is read from the forge in the run that closes the item, and
+  # tasks-axi renders any closed row carrying a `pr` link as "merged". An open
+  # pull request therefore must close as a plain completion that keeps the link
+  # and says the delivery still awaits its merge.
+  case_dir=$(make_case tasks-axi-close-open-pr)
+  write_meta "$case_dir" no-mistakes ship
+  printf '%s\n' 'pr=https://github.com/example/repo/pull/7' >> "$case_dir/state/task-x1.meta"
+  seed_backlog_in_flight "$case_dir"
+  # The row may already carry this link from an earlier record; the unconfirmed
+  # close has to remove it rather than let the closed row render as merged.
+  tasks-axi update task-x1 --pr https://github.com/example/repo/pull/7 \
+    --file "$case_dir/data/backlog.md" >/dev/null
+  add_gh_pr_merge_fact "$case_dir" OPEN ''
+
+  out=$(run_teardown "$case_dir" 2>&1) || fail "teardown of a task whose PR is still open failed: $out"
+  [ "$(backlog_row_state "$case_dir")" = "done" ] \
+    || fail "teardown left the item at $(backlog_row_state "$case_dir"): $out"
+  assert_no_grep '(merged ' "$case_dir/data/backlog.md" \
+    "a still-open pull request was recorded as a merge that never happened"
+  tasks-axi show task-x1 --file "$case_dir/data/backlog.md" \
+    | grep -F 'links: "pr:https://github.com/example/repo/pull/7"' >/dev/null \
+    && fail "the unconfirmed close kept an earlier pull-request link that renders as a merge"
+  assert_grep '(done ' "$case_dir/data/backlog.md" \
+    "the completed item did not record its completion"
+  tasks-axi show task-x1 --file "$case_dir/data/backlog.md" --full \
+    | grep -F 'body: "Delivered, merge not confirmed because it was still open when this finished: https://github.com/example/repo/pull/7. The link is a historical record whose merge was not verified in this run"' >/dev/null \
+    || fail "the unmerged close did not keep the pull-request link and the pending-merge fact in its note"
+  assert_absent "$case_dir/state/task-x1.backlog-close" \
+    "a landed unmerged close left its pending-close record behind"
+
+  # A pull request that was closed without merging tells the same truth, with
+  # the reason its own note carries.
+  case_dir=$(make_case tasks-axi-close-closed-pr)
+  write_meta "$case_dir" no-mistakes ship
+  printf '%s\n' 'pr=https://github.com/example/repo/pull/7' >> "$case_dir/state/task-x1.meta"
+  seed_backlog_in_flight "$case_dir"
+  add_gh_pr_merge_fact "$case_dir" CLOSED ''
+  out=$(run_teardown "$case_dir" 2>&1) || fail "teardown of a task whose PR was closed unmerged failed: $out"
+  assert_no_grep '(merged ' "$case_dir/data/backlog.md" \
+    "a pull request closed without merging was recorded as a merge"
+  tasks-axi show task-x1 --file "$case_dir/data/backlog.md" --full \
+    | grep -F 'closed without being merged' >/dev/null \
+    || fail "the closed-without-merge close did not state why the merge is unconfirmed"
+  pass "teardown records a completion, not a merge, when the forge does not report one"
+}
+
+test_teardown_close_keeps_the_link_when_the_close_itself_fails() {
+  local case_dir rc out real_tasks_axi
+  case_dir=$(make_case tasks-axi-close-failed-once)
+  write_meta "$case_dir" no-mistakes ship
+  printf '%s\n' 'pr=https://github.com/example/repo/pull/7' >> "$case_dir/state/task-x1.meta"
+  seed_backlog_in_flight "$case_dir"
+  tasks-axi update task-x1 --pr https://github.com/example/repo/pull/7 \
+    --file "$case_dir/data/backlog.md" >/dev/null
+  add_gh_pr_merge_fact "$case_dir" OPEN ''
+  # The close fails the way a lock or a backend error does, after the completion
+  # note is already durable and the title has lost the link.
+  real_tasks_axi=$(command -v tasks-axi)
+  cat > "$case_dir/fakebin/tasks-axi" <<SH
+#!/usr/bin/env bash
+if [ "\${1:-}" = done ] && [ "\${2:-}" = task-x1 ] && [ ! -e "$case_dir/close-failed-once" ]; then
+  : > "$case_dir/close-failed-once" || exit 93
+  exit 92
+fi
+exec "$real_tasks_axi" "\$@"
+SH
+  chmod +x "$case_dir/fakebin/tasks-axi"
+
+  set +e
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+  [ "$rc" -ne 0 ] || fail "the injected close failure reported success"
+  # The note was written before the title lost the link, so the URL survives.
+  tasks-axi show task-x1 --file "$case_dir/data/backlog.md" --full \
+    | grep -F 'https://github.com/example/repo/pull/7' >/dev/null \
+    || fail "the failed close lost the pull-request URL"
+  tasks-axi show task-x1 --file "$case_dir/data/backlog.md" --full \
+    | grep -F 'merge was not verified in this run' >/dev/null \
+    || fail "the failed close did not record why the merge is unconfirmed"
+
+  # The close is retried at the next session start from this record, so the record
+  # and the note it names both have to survive the failure.
+  assert_present "$case_dir/state/task-x1.backlog-close" \
+    "a failed close discarded its pending-close record"
+  assert_no_grep '(merged ' "$case_dir/data/backlog.md" \
+    "the failed close recorded a merge the forge never reported"
+  pass "a close that fails keeps the link its note already recorded"
+}
+
+test_teardown_verified_close_drops_another_link_no_run_verified() {
+  local case_dir out
+  case_dir=$(make_case tasks-axi-close-verified-with-other-link)
+  write_meta "$case_dir" no-mistakes ship
+  printf '%s\n' 'pr=https://github.com/example/repo/pull/9' >> "$case_dir/state/task-x1.meta"
+  seed_backlog_in_flight "$case_dir"
+  # The row already carries a link for a different, still-open pull request.
+  tasks-axi update task-x1 --pr https://github.com/example/repo/pull/7 \
+    --file "$case_dir/data/backlog.md" >/dev/null
+  cat > "$case_dir/fakebin/gh" <<'SH'
+#!/usr/bin/env bash
+case "${1:-} ${2:-}" in
+  "pr view")
+    case " $* " in
+      *"state,mergedAt,url"*)
+        case " $* " in
+          *"/pull/9"*) printf '%s	%s	%s
+' 'MERGED' '2026-07-14T00:00:00Z' 'https://github.com/example/repo/pull/9' ; exit 0 ;;
+          *) printf '%s	%s	%s
+' 'OPEN' '' "${3:-}" ; exit 0 ;;
+        esac
+        ;;
+    esac
+    ;;
+esac
+echo "error: pull request not found" >&2
+exit 1
+SH
+  chmod +x "$case_dir/fakebin/gh"
+
+  out=$(run_teardown "$case_dir" 2>&1) || fail "teardown of a verified merge beside an open link failed: $out"
+  [ "$(backlog_row_state "$case_dir")" = "done" ] \
+    || fail "teardown left the item at $(backlog_row_state "$case_dir"): $out"
+  tasks-axi show task-x1 --file "$case_dir/data/backlog.md" \
+    | grep -F 'links: "pr:https://github.com/example/repo/pull/9"' >/dev/null \
+    || fail "the verified close did not keep the merge it read"
+  tasks-axi show task-x1 --file "$case_dir/data/backlog.md" \
+    | sed -n 's/^  title: //p' | grep -F 'pull/7' >/dev/null \
+    && fail "the verified close kept a second, unverified link on the title"
+  tasks-axi show task-x1 --file "$case_dir/data/backlog.md" \
+    | sed -n 's/^  links: //p' | grep -F 'pull/7' >/dev/null \
+    && fail "the verified close kept a second, unverified structured link"
+  tasks-axi show task-x1 --file "$case_dir/data/backlog.md" --full \
+    | grep -F 'Historical record: https://github.com/example/repo/pull/7' >/dev/null \
+    || fail "the verified close dropped the other link instead of noting it"
+  pass "a verified close keeps its merge and notes any other link no run verified"
+}
+
+test_teardown_close_keeps_every_link_it_downgrades() {
+  local case_dir out
+  local older=https://github.com/example/repo/pull/9
+  local current=https://github.com/example/repo/pull/90
+  # The row carries two pull-request links and the completion note names only
+  # the longer URL. A guard that matches any link, or matches by substring,
+  # skips the note that names both and the strip then removes both from the
+  # title, so the older URL would survive nowhere on the row.
+  case_dir=$(make_case tasks-axi-close-two-unverified-links)
+  write_meta "$case_dir" no-mistakes ship
+  printf 'pr=%s\n' "$current" >> "$case_dir/state/task-x1.meta"
+  seed_backlog_in_flight "$case_dir"
+  tasks-axi update task-x1 --pr "$older" --file "$case_dir/data/backlog.md" >/dev/null
+  tasks-axi update task-x1 --pr "$current" --file "$case_dir/data/backlog.md" >/dev/null
+  cat > "$case_dir/fakebin/gh-axi" <<'SH'
+#!/usr/bin/env bash
+case "${1:-} ${2:-}" in
+  "pr list") printf '%s\n' "count: 0 (showing first 0)" "pull_requests[]: []" ; exit 0 ;;
+esac
+exit 0
+SH
+  cat > "$case_dir/fakebin/gh" <<'SH'
+#!/usr/bin/env bash
+case "${1:-} ${2:-}" in
+  "pr view")
+    case " $* " in
+      *"state,mergedAt,url"*) printf '%s\t%s\t%s\n' 'OPEN' '' "${3:-}" ; exit 0 ;;
+    esac
+    ;;
+esac
+echo "error: pull request not found" >&2
+exit 1
+SH
+  chmod +x "$case_dir/fakebin/gh-axi" "$case_dir/fakebin/gh"
+
+  out=$(run_teardown "$case_dir" 2>&1) || fail "teardown of two unverified links failed: $out"
+  [ "$(backlog_row_state "$case_dir")" = "done" ] \
+    || fail "teardown left the item at $(backlog_row_state "$case_dir"): $out"
+  assert_no_grep '(merged ' "$case_dir/data/backlog.md" \
+    "two still-open pull requests were recorded as a merge"
+  tasks-axi show task-x1 --file "$case_dir/data/backlog.md" \
+    | grep -F 'links: none' >/dev/null \
+    || fail "the close kept a structured link no run verified"
+  tasks-axi show task-x1 --file "$case_dir/data/backlog.md" --full \
+    | grep -F "Historical record: $older, $current" >/dev/null \
+    || fail "the close dropped an unverified link instead of noting every one"
+  tasks-axi show task-x1 --file "$case_dir/data/backlog.md" \
+    | sed -n 's/^  title: //p' | grep -F 'pull/' >/dev/null \
+    && fail "the close left an unverified link on the title"
+  pass "a close notes every unverified link before stripping the title"
+}
+
+test_teardown_retain_keeps_every_link_it_downgrades() {
+  local case_dir out
+  local older=https://github.com/example/repo/pull/9
+  local current=https://github.com/example/repo/pull/90
+  case_dir=$(make_case tasks-axi-retain-two-unverified-links)
+  write_meta "$case_dir" no-mistakes ship
+  printf 'pr=%s\n' "$current" >> "$case_dir/state/task-x1.meta"
+  seed_backlog_in_flight "$case_dir"
+  tasks-axi update task-x1 --pr "$older" --file "$case_dir/data/backlog.md" >/dev/null
+  tasks-axi update task-x1 --pr "$current" --file "$case_dir/data/backlog.md" >/dev/null
+  tasks-axi hold task-x1 --reason "captain merge approval pending" --kind captain \
+    --file "$case_dir/data/backlog.md" >/dev/null \
+    || fail "could not hold the two-link fixture for the captain"
+  cat > "$case_dir/fakebin/gh-axi" <<'SH'
+#!/usr/bin/env bash
+case "${1:-} ${2:-}" in
+  "pr list") printf '%s\n' "count: 0 (showing first 0)" "pull_requests[]: []" ; exit 0 ;;
+esac
+exit 0
+SH
+  cat > "$case_dir/fakebin/gh" <<'SH'
+#!/usr/bin/env bash
+case "${1:-} ${2:-}" in
+  "pr view")
+    case " $* " in
+      *"state,mergedAt,url"*) printf '%s\t%s\t%s\n' 'OPEN' '' "${3:-}" ; exit 0 ;;
+    esac
+    ;;
+esac
+echo "error: pull request not found" >&2
+exit 1
+SH
+  chmod +x "$case_dir/fakebin/gh-axi" "$case_dir/fakebin/gh"
+
+  out=$(run_teardown "$case_dir" 2>&1) || fail "retention of two unverified links failed: $out"
+  [ "$(backlog_row_state "$case_dir")" = "queued" ] \
+    || fail "teardown left the held row at $(backlog_row_state "$case_dir"): $out"
+  assert_no_grep '(merged ' "$case_dir/data/backlog.md" \
+    "a retained row with two open pull requests rendered as a merge"
+  tasks-axi show task-x1 --file "$case_dir/data/backlog.md" \
+    | grep -F 'links: none' >/dev/null \
+    || fail "the retained row kept a structured link no run verified"
+  tasks-axi show task-x1 --file "$case_dir/data/backlog.md" --full \
+    | grep -F "Historical record: $older, $current" >/dev/null \
+    || fail "the retention dropped an unverified link instead of noting every one"
+  tasks-axi show task-x1 --file "$case_dir/data/backlog.md" \
+    | sed -n 's/^  title: //p' | grep -F 'pull/' >/dev/null \
+    && fail "the retained row left an unverified link on the title"
+  pass "a retention notes every unverified link before stripping the title"
+}
+
+test_teardown_records_the_merge_the_forge_confirms() {
+  local case_dir out
+  case_dir=$(make_case tasks-axi-close-merged-pr)
+  write_meta "$case_dir" no-mistakes ship
+  printf '%s\n' 'pr=https://github.com/example/repo/pull/7' >> "$case_dir/state/task-x1.meta"
+  seed_backlog_in_flight "$case_dir"
+  add_gh_pr_merge_fact "$case_dir" MERGED '2026-06-26T00:00:00Z'
+
+  out=$(run_teardown "$case_dir" 2>&1) || fail "teardown of a task with a merged PR failed: $out"
+  [ "$(backlog_row_state "$case_dir")" = "done" ] \
+    || fail "teardown left the item at $(backlog_row_state "$case_dir"): $out"
+  assert_grep '(merged ' "$case_dir/data/backlog.md" \
+    "a merge the forge confirms was not recorded as one"
+  tasks-axi show task-x1 --file "$case_dir/data/backlog.md" \
+    | grep -F 'links: "pr:https://github.com/example/repo/pull/7"' >/dev/null \
+    || fail "a confirmed merge no longer closed the item with its pr link"
+  pass "teardown keeps recording a merge the forge confirms, with its pr link"
+}
+
+test_teardown_close_states_an_unreadable_pr_without_claiming_a_merge() {
+  local case_dir out
+  # The default fixture's forge stubs fail every read, which is the shape of a
+  # network error, an absent client, or an expired credential. None of those is
+  # evidence of a merge, so the record must say the read failed.
+  case_dir=$(make_case tasks-axi-close-unreadable-pr)
+  write_meta "$case_dir" no-mistakes ship
+  printf '%s\n' 'pr=https://github.com/example/repo/pull/7' >> "$case_dir/state/task-x1.meta"
+  seed_backlog_in_flight "$case_dir"
+
+  out=$(run_teardown "$case_dir" 2>&1) || fail "teardown with an unreadable PR state failed: $out"
+  [ "$(backlog_row_state "$case_dir")" = "done" ] \
+    || fail "teardown left the item at $(backlog_row_state "$case_dir"): $out"
+  assert_no_grep '(merged ' "$case_dir/data/backlog.md" \
+    "an unreadable pull-request state was recorded as a merge"
+  tasks-axi show task-x1 --file "$case_dir/data/backlog.md" --full \
+    | grep -F 'pull request state could not be read' >/dev/null \
+    || fail "the unreadable close did not state why the merge is unconfirmed"
+  assert_grep 'https://github.com/example/repo/pull/7' "$case_dir/data/backlog.md" \
+    "the unreadable close dropped the pull-request link"
+  pass "teardown states an unreadable pull-request state instead of claiming a merge"
+}
+
+test_teardown_retain_never_claims_a_merge_it_did_not_read() {
+  local case_dir out pr
+  # The retention path records the completion on a row that stays open for the
+  # captain. A pull-request link there is not a merge either: tasks-axi renders
+  # the row as merged as soon as the answer closes it, so it must travel as the
+  # same unconfirmed-completion note the close uses.
+  case_dir=$(make_case tasks-axi-retain-open-pr)
+  write_meta "$case_dir" no-mistakes ship
+  printf '%s\n' 'pr=https://github.com/example/repo/pull/7' >> "$case_dir/state/task-x1.meta"
+  seed_backlog_in_flight "$case_dir"
+  # An earlier record already attached this link to the row; a still-open pull
+  # request must not leave it there to render as merged when the captain answers.
+  tasks-axi update task-x1 --pr https://github.com/example/repo/pull/7 \
+    --file "$case_dir/data/backlog.md" >/dev/null
+  tasks-axi hold task-x1 --reason "captain merge approval pending" --kind captain \
+    --file "$case_dir/data/backlog.md" >/dev/null \
+    || fail "could not hold the fixture row for the captain"
+  add_gh_pr_merge_fact "$case_dir" OPEN ''
+
+  out=$(run_teardown "$case_dir" 2>&1) || fail "teardown of a captain-held open PR failed: $out"
+  [ "$(backlog_row_state "$case_dir")" = "queued" ] \
+    || fail "teardown did not retain the captain-held row: $(backlog_row_state "$case_dir"): $out"
+  assert_no_grep '(merged ' "$case_dir/data/backlog.md" \
+    "a retained row with a still-open pull request rendered as a merge that never happened"
+  tasks-axi show task-x1 --file "$case_dir/data/backlog.md" \
+    | grep -F 'links: "pr:https://github.com/example/repo/pull/7"' >/dev/null \
+    && fail "the retained row attached an unverified pull request as its pr link"
+  tasks-axi show task-x1 --file "$case_dir/data/backlog.md" --full \
+    | grep -F "Deliverable of the finished work: Delivered, merge not confirmed because it was still open when this finished: https://github.com/example/repo/pull/7. The link is a historical record whose merge was not verified in this run" >/dev/null \
+    || fail "the retained row did not keep the deliverable and the pending-merge fact in its note"
+  assert_absent "$case_dir/state/task-x1.backlog-close" \
+    "a retained row left its pending-close record behind"
+
+  # A retention that records no pull-request link must also drop an earlier one,
+  # or the captain's later answer closes the row as a merge nobody read.
+  case_dir=$(make_case tasks-axi-retain-without-pr-record)
+  pr=https://github.com/example/repo/pull/7
+  write_meta "$case_dir" no-mistakes ship
+  seed_backlog_in_flight "$case_dir"
+  tasks-axi update task-x1 --pr "$pr" --file "$case_dir/data/backlog.md" >/dev/null
+  tasks-axi hold task-x1 --reason "captain merge approval pending" --kind captain \
+    --file "$case_dir/data/backlog.md" >/dev/null \
+    || fail "could not hold the fixture row without a recorded pull request"
+  out=$(run_teardown "$case_dir" 2>&1) || fail "teardown of a held row without a recorded PR failed: $out"
+  [ "$(backlog_row_state "$case_dir")" = "queued" ] \
+    || fail "teardown did not retain the held row without a recorded PR: $(backlog_row_state "$case_dir"): $out"
+  assert_no_grep '(merged ' "$case_dir/data/backlog.md" \
+    "a retained row without a merge read left an earlier pull-request link"
+  assert_not_contains "$(tasks-axi show task-x1 --file "$case_dir/data/backlog.md")" \
+    "links: \"pr:$pr\"" "the retention without a merge kept an earlier pull-request link"
+  pass "teardown retains a captain-held row without claiming a merge the forge did not report"
+}
+
+test_teardown_close_without_a_merge_clears_an_earlier_pr_link() {
+  local case_dir out pr
+  # A close that records no pull-request link still must not leave an earlier
+  # one on the row: tasks-axi would render the closed row as merged even though
+  # this run read no merge.
+  pr=https://github.com/example/repo/pull/7
+  case_dir=$(make_case tasks-axi-close-without-pr-record)
+  write_meta "$case_dir" no-mistakes ship
+  seed_backlog_in_flight "$case_dir"
+  tasks-axi update task-x1 --pr "$pr" --file "$case_dir/data/backlog.md" >/dev/null
+
+  out=$(run_teardown "$case_dir" 2>&1) || fail "teardown with only an earlier pull-request link failed: $out"
+  [ "$(backlog_row_state "$case_dir")" = "done" ] \
+    || fail "teardown left the item at $(backlog_row_state "$case_dir"): $out"
+  assert_no_grep '(merged ' "$case_dir/data/backlog.md" \
+    "a close that read no merge left an earlier pull-request link rendering as merged"
+  assert_not_contains "$(tasks-axi show task-x1 --file "$case_dir/data/backlog.md")" \
+    "links: \"pr:$pr\"" "the close without a merge kept an earlier pull-request link"
+  pass "teardown clears an earlier pull-request link when the close records no merge"
+}
+
+test_teardown_records_a_renderer_accepted_link_as_an_unconfirmed_note() {
+  local case_dir out url=https://github.com/o--o/repo/pull/7
+  # tasks-axi's own classifier accepts a pull-request link this script's parser
+  # refuses (a repeated hyphen in the owner) and renders it as "merged", so the
+  # `pr` shape may not be passed on the parser's say-so alone: the link is
+  # recorded as a note, which keeps the URL and claims no merge.
+  case_dir=$(make_case tasks-axi-renderer-accepted-link)
+  write_meta "$case_dir" no-mistakes ship
+  printf 'pr=%s\n' "$url" >> "$case_dir/state/task-x1.meta"
+  seed_backlog_in_flight "$case_dir"
+  cat > "$case_dir/fakebin/gh" <<'SH'
+#!/usr/bin/env bash
+echo "error: pull request not found" >&2
+exit 1
+SH
+  chmod +x "$case_dir/fakebin/gh"
+
+  out=$(run_teardown "$case_dir" 2>&1) || fail "teardown of a link the renderer accepts failed: $out"
+  [ "$(backlog_row_state "$case_dir")" = "done" ] \
+    || fail "teardown left the item at $(backlog_row_state "$case_dir"): $out"
+  assert_no_grep '(merged ' "$case_dir/data/backlog.md" \
+    "a link the gate could not classify was recorded as a merge nobody read"
+  tasks-axi show task-x1 --file "$case_dir/data/backlog.md" --full \
+    | grep -F "body: \"Delivered, merge not confirmed because its pull request state could not be read: $url. The link is a historical record whose merge was not verified in this run\"" >/dev/null \
+    || fail "the renderer-accepted link was not kept as an unconfirmed note"
+  tasks-axi show task-x1 --file "$case_dir/data/backlog.md" \
+    | grep -F "links: \"pr:$url\"" >/dev/null \
+    && fail "the unconfirmed close passed the link as a pr argument that renders as merged"
+  assert_grep '(done ' "$case_dir/data/backlog.md" \
+    "the completed item did not record its completion"
+
+  # A Forgejo-style `pulls` path on a host this script refuses to read (its
+  # repository segment ends in .git) is the live shape the reviewer reproduced:
+  # tasks-axi accepts it and renders "(merged ...)", so no run may pass it as a
+  # pr argument.
+  case_dir=$(make_case tasks-axi-renderer-accepted-pulls-path)
+  write_meta "$case_dir" no-mistakes ship
+  printf '%s\n' 'pr=https://forge.example.com/team/api.git/pulls/5' >> "$case_dir/state/task-x1.meta"
+  seed_backlog_in_flight "$case_dir"
+  cat > "$case_dir/fakebin/gh" <<'SH'
+#!/usr/bin/env bash
+echo "error: pull request not found" >&2
+exit 1
+SH
+  chmod +x "$case_dir/fakebin/gh"
+
+  out=$(run_teardown "$case_dir" 2>&1) || fail "teardown of a pulls-path link failed: $out"
+  [ "$(backlog_row_state "$case_dir")" = "done" ] \
+    || fail "teardown left the pulls-path item at $(backlog_row_state "$case_dir"): $out"
+  assert_no_grep '(merged ' "$case_dir/data/backlog.md" \
+    "a pulls-path link the gate could not classify was recorded as a merge nobody read"
+  assert_grep 'api.git/pulls/5' "$case_dir/data/backlog.md" \
+    "the unread pulls-path link was dropped instead of kept in the note"
+
+  # The same link shape already sitting on the ROW's title: the title splitter
+  # has to recognise it too, or the close leaves it there and the row renders as
+  # a merge no run read.
+  case_dir=$(make_case tasks-axi-renderer-accepted-title-link)
+  write_meta "$case_dir" no-mistakes ship
+  printf '%s\n' 'pr=https://github.com/o--o/repo/pull/7' >> "$case_dir/state/task-x1.meta"
+  seed_backlog_in_flight "$case_dir"
+  tasks-axi update task-x1 --pr https://github.com/o--o/repo/pull/7 \
+    --file "$case_dir/data/backlog.md" >/dev/null
+  cat > "$case_dir/fakebin/gh" <<'SH'
+#!/usr/bin/env bash
+echo "error: pull request not found" >&2
+exit 1
+SH
+  chmod +x "$case_dir/fakebin/gh"
+
+  out=$(run_teardown "$case_dir" 2>&1) || fail "teardown of a renderer-accepted title link failed: $out"
+  [ "$(backlog_row_state "$case_dir")" = "done" ] \
+    || fail "teardown left the title-link item at $(backlog_row_state "$case_dir"): $out"
+  assert_no_grep '(merged ' "$case_dir/data/backlog.md" \
+    "a renderer-accepted link left on the title rendered the closed row as a merge"
+  tasks-axi show task-x1 --file "$case_dir/data/backlog.md" --full \
+    | grep -F 'https://github.com/o--o/repo/pull/7' >/dev/null \
+    || fail "the title-side unread link was dropped instead of kept in the note"
+  pass "teardown keeps a renderer-accepted but unparseable link as an unconfirmed note"
+}
+
+test_teardown_records_a_long_but_recordable_pr_link_as_its_unconfirmed_note() {
+  local case_dir out url host owner repo head
+  # A self-hosted Forgejo pull-request URL can exceed the old 300-byte note
+  # bound while still fitting the 2048-byte --pr bound the pending-close
+  # validator enforces. The completion note must stay recordable, or cleanup of
+  # landed work would refuse for a link the record itself accepts.
+  host="$(printf 'a%.0s' {1..60}).$(printf 'b%.0s' {1..60}).$(printf 'c%.0s' {1..60})"
+  owner=$(printf 'o%.0s' {1..60})
+  repo=$(printf 'r%.0s' {1..60})
+  url="https://$host/$owner/$repo/pulls/7"
+  case_dir=$(make_case tasks-axi-long-unconfirmed-pr)
+  write_meta "$case_dir" no-mistakes ship
+  printf 'pr=%s\n' "$url" >> "$case_dir/state/task-x1.meta"
+  seed_backlog_in_flight "$case_dir"
+  head=$(git -C "$case_dir/wt" rev-parse HEAD)
+  cat > "$case_dir/fakebin/tea" <<SH
+#!/usr/bin/env bash
+case "\$*" in
+  "login list --output json")
+    printf '%s\n' '[{"name":"forge","url":"https://$host"}]'
+    exit 0 ;;
+esac
+case "\${1:-} \${2:-}" in
+  "api --login")
+    printf '{"number":7,"state":"open","merged":false,"head":{"sha":"$head"}}\n'
+    exit 0 ;;
+esac
+exit 1
+SH
+  chmod +x "$case_dir/fakebin/tea"
+
+  out=$(run_teardown "$case_dir" 2>&1) \
+    || fail "teardown refused to record a long but recordable pull-request link: $out"
+  [ "$(backlog_row_state "$case_dir")" = "done" ] \
+    || fail "teardown left the item at $(backlog_row_state "$case_dir"): $out"
+  assert_no_grep '(merged ' "$case_dir/data/backlog.md" \
+    "a long still-open pull request was recorded as a merge"
+  assert_grep "$url" "$case_dir/data/backlog.md" \
+    "the long pull-request link was dropped from the completion"
+  pass "teardown records a long but recordable pull-request link as an unconfirmed note"
+}
+
+test_teardown_closes_a_gerrit_task_with_its_change_url_as_a_note() {
+  local case_dir out real_tasks_axi gerrit_url=https://gerrit.example.com/c/project/+/12345
+  case_dir=$(make_case tasks-axi-close-gerrit)
+  write_meta "$case_dir" no-mistakes ship
+  printf 'pr=%s\n' "$gerrit_url" >> "$case_dir/state/task-x1.meta"
+  seed_backlog_in_flight "$case_dir"
+  # Pin the refusal tasks-axi applies to a --pr link that is not a canonical
+  # GitHub pull request, so this case keeps reproducing whatever the installed
+  # release accepts.
+  real_tasks_axi=$(command -v tasks-axi)
+  cat > "$case_dir/fakebin/tasks-axi" <<SH
+#!/usr/bin/env bash
+previous=
+for arg in "\$@"; do
+  if [ "\$previous" = --pr ] && ! [[ "\$arg" =~ ^https://github\.com/[^/]+/[^/]+/pull/[0-9]+\$ ]]; then
+    echo "error: \"Task pr link must be a canonical pull request URL\""
+    exit 1
+  fi
+  previous=\$arg
+done
+exec "$real_tasks_axi" "\$@"
+SH
+  chmod +x "$case_dir/fakebin/tasks-axi"
+
+  out=$(run_teardown "$case_dir" 2>&1) || fail "teardown of a landed Gerrit task failed: $out"
+  [ "$(backlog_row_state "$case_dir")" = "done" ] \
+    || fail "teardown left a landed Gerrit task's backlog item at $(backlog_row_state "$case_dir"): $out"
+  tasks-axi show task-x1 --file "$case_dir/data/backlog.md" --full \
+    | grep -F "body: \"Gerrit change $gerrit_url\"" >/dev/null \
+    || fail "closed Gerrit backlog item did not record its change URL as a note"
+  assert_absent "$case_dir/state/task-x1.backlog-close" \
+    "a landed Gerrit close left its pending-close record behind"
+
+  case_dir=$(make_case tasks-axi-close-github-under-refusal)
+  write_meta "$case_dir" no-mistakes ship
+  printf '%s\n' 'pr=https://github.com/example/repo/pull/7' >> "$case_dir/state/task-x1.meta"
+  seed_backlog_in_flight "$case_dir"
+  cp "$TMP_ROOT/tasks-axi-close-gerrit/fakebin/tasks-axi" "$case_dir/fakebin/tasks-axi"
+  # A canonical pull request URL is still recorded as the row's pr link, which
+  # is now the confirmed merge the forge reports rather than the link's
+  # presence alone.
+  add_gh_pr_merge_fact "$case_dir" MERGED '2026-06-26T00:00:00Z'
+  out=$(run_teardown "$case_dir" 2>&1) || fail "teardown of a landed GitHub task failed: $out"
+  tasks-axi show task-x1 --file "$case_dir/data/backlog.md" \
+    | grep -F 'links: "pr:https://github.com/example/repo/pull/7"' >/dev/null \
+    || fail "a GitHub pull request no longer closed as the item's pr link"
+  pass "teardown closes a landed Gerrit task with its change URL as a note and a GitHub task with --pr"
+}
+
+test_teardown_closes_a_gitlab_task_with_its_merge_request_url_as_a_note() {
+  local case_dir out real_tasks_axi url forge
+  local gitlab_url=https://gitlab.example.com/group/sub/repo/-/merge_requests/12
+  case_dir=$(make_case tasks-axi-close-gitlab)
+  write_meta "$case_dir" no-mistakes ship
+  printf 'pr=%s\n' "$gitlab_url" >> "$case_dir/state/task-x1.meta"
+  seed_backlog_in_flight "$case_dir"
+  # Pin the refusal tasks-axi applies to a --pr link that is neither a GitHub
+  # nor a Forgejo pull request, so this case keeps reproducing whatever the
+  # installed release accepts.
+  real_tasks_axi=$(command -v tasks-axi)
+  cat > "$case_dir/fakebin/tasks-axi" <<SH
+#!/usr/bin/env bash
+previous=
+for arg in "\$@"; do
+  if [ "\$previous" = --pr ] && ! [[ "\$arg" =~ ^https://[^/]+/[^/]+/[^/]+/pulls?/[0-9]+\$ ]]; then
+    echo "error: \"Task pr link must be a canonical pull request URL\""
+    exit 1
+  fi
+  previous=\$arg
+done
+exec "$real_tasks_axi" "\$@"
+SH
+  chmod +x "$case_dir/fakebin/tasks-axi"
+
+  out=$(run_teardown "$case_dir" 2>&1) || fail "teardown of a landed GitLab task failed: $out"
+  [ "$(backlog_row_state "$case_dir")" = "done" ] \
+    || fail "teardown left a landed GitLab task's backlog item at $(backlog_row_state "$case_dir"): $out"
+  tasks-axi show task-x1 --file "$case_dir/data/backlog.md" --full \
+    | grep -F "body: \"GitLab merge request $gitlab_url\"" >/dev/null \
+    || fail "closed GitLab backlog item did not record its merge request URL as a note"
+  assert_absent "$case_dir/state/task-x1.backlog-close" \
+    "a landed GitLab close left its pending-close record behind"
+
+  for url in https://github.com/example/repo/pull/7 https://forgejo.example.com/example/repo/pulls/7; do
+    forge=${url#https://}
+    case_dir=$(make_case "tasks-axi-close-pr-under-gitlab-refusal-${forge%%.*}")
+    write_meta "$case_dir" no-mistakes ship
+    printf 'pr=%s\n' "$url" >> "$case_dir/state/task-x1.meta"
+    seed_backlog_in_flight "$case_dir"
+    cp "$TMP_ROOT/tasks-axi-close-gitlab/fakebin/tasks-axi" "$case_dir/fakebin/tasks-axi"
+    # A canonical pull request URL still closes with its pr link, which now
+    # needs the merge the forge reports: GitHub reads through gh, Forgejo
+    # through tea.
+    case "$url" in
+      https://github.com/*) add_gh_pr_merge_fact "$case_dir" MERGED '2026-06-26T00:00:00Z' ;;
+      *) add_tea_forgejo_merged_pr "$case_dir" 7 "$(git -C "$case_dir/wt" rev-parse HEAD)" ;;
+    esac
+    out=$(run_teardown "$case_dir" 2>&1) || fail "teardown of a landed task with $url failed: $out"
+    tasks-axi show task-x1 --file "$case_dir/data/backlog.md" \
+      | grep -F "links: \"pr:$url\"" >/dev/null \
+      || fail "$url no longer closed as the item's pr link"
+  done
+  pass "teardown closes a landed GitLab task with its merge request URL as a note and GitHub and Forgejo tasks with --pr"
 }
 
 test_teardown_manual_backend_leaves_the_backlog_to_the_operator() {
@@ -1123,6 +1812,52 @@ SH
   pass "worktree whose content already landed in the default branch is torn down (content fallback)"
 }
 
+# A task recording base_branch= landed when its content reached that branch, not
+# the default branch: a squash merge into the base branch is the landing.
+test_content_fallback_uses_recorded_base_branch() {
+  local case_dir rc landed tmp
+  for landed in base default; do
+    case_dir=$(make_case "content-base-$landed")
+    write_meta "$case_dir" direct-PR ship
+    printf 'base_branch=feature/hub\n' >> "$case_dir/state/task-x1.meta"
+    tmp="$case_dir/_hub"
+    git clone -q "$case_dir/origin.git" "$tmp"
+    git -C "$tmp" push -q origin HEAD:refs/heads/feature/hub
+    rm -rf "$tmp"
+    wt_commit_file "$case_dir" feature.txt hello "add feature"
+    if [ "$landed" = base ]; then
+      tmp="$case_dir/_land"
+      git clone -q "$case_dir/origin.git" "$tmp"
+      git -C "$tmp" checkout -q feature/hub
+      printf 'hello\n' > "$tmp/feature.txt"
+      git -C "$tmp" add feature.txt
+      git -C "$tmp" -c user.email=t@t -c user.name=t commit -q -m "squash feature.txt"
+      git -C "$tmp" push -q origin HEAD:feature/hub
+      rm -rf "$tmp"
+    else
+      land_on_origin_main "$case_dir" feature.txt hello
+    fi
+    cat > "$case_dir/fakebin/treehouse" <<'SH'
+#!/usr/bin/env bash
+exit 0
+SH
+    chmod +x "$case_dir/fakebin/treehouse"
+
+    set +e
+    run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr"
+    rc=$?
+    set -e
+    if [ "$landed" = base ]; then
+      expect_code 0 "$rc" "content-base: content squashed into the recorded base branch should count as landed"
+      assert_absent "$case_dir/state/task-x1.meta" "content-base: teardown kept the record of landed work"
+    else
+      [ "$rc" -ne 0 ] || fail "content-base: content only on the default branch passed for a task based on feature/hub"
+      assert_present "$case_dir/state/task-x1.meta" "content-base: a refused teardown removed the task record"
+    fi
+  done
+  pass "the content-landed fallback checks a task's recorded base branch, not the default branch"
+}
+
 test_content_fallback_refreshes_stale_origin_ref() {
   local case_dir rc
   case_dir=$(make_case content-stale-ref)
@@ -1165,6 +1900,76 @@ test_dirty_worktree_refuses() {
   grep -q REFUSED "$case_dir/stderr" || fail "dirty-wt: no REFUSED line in stderr"
   grep -q "uncommitted changes" "$case_dir/stderr" || fail "dirty-wt: refusal did not cite uncommitted changes"
   pass "dirty worktree is refused even when its committed work has landed (dirty always wins)"
+}
+
+assert_dirty_diagnostic() {
+  local kind=$1 mode=$2 case_dir rc before n
+  case_dir=$(make_case "dirty-$kind-$mode")
+  write_meta "$case_dir" "$mode" ship
+  wt_commit_file "$case_dir" feature.txt hello
+  # Exercise both dirty refusal sites: remote-reachable work and local-only
+  # work merged into local main but absent from every remote.
+  if [ "$mode" = local-only ]; then
+    git -C "$case_dir/project" merge -q --ff-only fm/task-x1
+  else
+    git -C "$case_dir/wt" push -q origin fm/task-x1
+  fi
+  if [ "$kind" != untracked ]; then
+    printf '%s\n' 'uncommitted edit' > "$case_dir/wt/feature.txt"
+    # Cover index edits as well as unstaged edits.
+    [ "$mode" != local-only ] || git -C "$case_dir/wt" add feature.txt
+  fi
+  if [ "$kind" != tracked ]; then
+    mkdir "$case_dir/wt/00 proof scratch"
+    printf '%s\n' 'manual server log' > "$case_dir/wt/00 proof scratch/server.log"
+    for n in 01 02 03 04 05 06 07 08 09 10 11; do
+      touch "$case_dir/wt/$n-scratch.txt"
+    done
+    # Preserve the existing exemptions without counting them as leftovers.
+    mkdir "$case_dir/wt/.claude"
+    touch "$case_dir/wt/.claude/settings.local.json" "$case_dir/wt/.fm-grok-turnend"
+  fi
+  before=$(git -C "$case_dir/wt" status --porcelain)
+  rc=0
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  expect_code 1 "$rc" "$kind/$mode: dirty teardown must still refuse"
+  grep -q REFUSED "$case_dir/stderr" || fail "$kind/$mode: no refusal"
+  if [ "$kind" = untracked ]; then
+    grep -Fq 'uncommitted changes present (untracked-only leftovers)' "$case_dir/stderr" \
+      || fail "$kind/$mode: missing untracked-only classification"
+    ! grep -q 'includes tracked edits' "$case_dir/stderr" || fail "$kind/$mode: misclassified as tracked"
+  else
+    grep -Fq 'uncommitted changes present (includes tracked edits)' "$case_dir/stderr" \
+      || fail "$kind/$mode: missing tracked-edit classification"
+    ! grep -q 'untracked-only' "$case_dir/stderr" || fail "$kind/$mode: misclassified as untracked-only"
+  fi
+  if [ "$kind" != tracked ]; then
+    grep -Fq '00 proof scratch/' "$case_dir/stderr" || fail "$kind/$mode: scratch folder not named"
+    grep -Fxq '  09-scratch.txt' "$case_dir/stderr" || fail "$kind/$mode: tenth path missing"
+    ! grep -q '10-scratch.txt\|11-scratch.txt\|\.claude/\|\.fm-grok-turnend' "$case_dir/stderr" \
+      || fail "$kind/$mode: path list exceeded its bound or included exempt files"
+    grep -Fq 'additional untracked paths omitted' "$case_dir/stderr" || fail "$kind/$mode: no truncation notice"
+  else
+    ! grep -q 'untracked paths' "$case_dir/stderr" || fail "$kind/$mode: invented untracked paths"
+  fi
+  [ -f "$case_dir/state/task-x1.meta" ] || fail "$kind/$mode: task metadata removed"
+  [ "$before" = "$(git -C "$case_dir/wt" status --porcelain)" ] || fail "$kind/$mode: worktree changed"
+  pass "$kind/$mode: dirty refusal classifies leftovers and preserves work"
+}
+
+test_untracked_only_refusal_diagnostic() {
+  assert_dirty_diagnostic untracked no-mistakes
+  assert_dirty_diagnostic untracked local-only
+}
+
+test_tracked_edit_refusal_diagnostic() {
+  assert_dirty_diagnostic tracked no-mistakes
+  assert_dirty_diagnostic tracked local-only
+}
+
+test_mixed_refusal_diagnostic() {
+  assert_dirty_diagnostic mixed no-mistakes
+  assert_dirty_diagnostic mixed local-only
 }
 
 test_gh_error_and_content_absent_refuses() {
@@ -2395,6 +3200,146 @@ test_herdr_flat_teardown_preflight_refuses_before_changes() {
   pass "herdr flat teardown preflight refuses before every destructive change"
 }
 
+# The Herdr presentation-lock namespace is named per OS account. These cases
+# act as a fixture account uid (via an `id -u` shim) so they never touch the
+# real account's namespace or the old shared /tmp/firstmate-herdr-presentation,
+# and every directory the fixture account resolves is really owned by the
+# running account, i.e. by another uid from the fixture account's view.
+# FM_FAKE_NS_STAT names one path whose owner and mode the `stat` shim reports
+# instead; the adapter reads ownership through a PATH `stat` only on its non-
+# Darwin branch, so the arms that need it run only there.
+herdr_lock_ns_fake_uid() {
+  printf '%s' "$((3000000000 + $$ % 1000000))"
+}
+
+configure_herdr_lock_ns_shims() {  # <case-dir>
+  local case_dir=$1 real_id real_stat
+  real_id=$(command -v id); real_stat=$(command -v stat)
+  cat > "$case_dir/fakebin/id" <<SH
+#!/usr/bin/env bash
+if [ "\${1:-}" = -u ] && [ "\$#" -eq 1 ] && [ -n "\${FM_FAKE_ACCOUNT_UID:-}" ]; then
+  printf '%s\n' "\$FM_FAKE_ACCOUNT_UID"
+  exit 0
+fi
+exec "$real_id" "\$@"
+SH
+  cat > "$case_dir/fakebin/stat" <<SH
+#!/usr/bin/env bash
+if [ "\$#" -eq 3 ] && [ "\$1" = -c ] && [ -n "\${FM_FAKE_NS_STAT:-}" ] \\
+  && [ "\$3" = "\${FM_FAKE_NS_STAT%%:*}" ]; then
+  rest=\${FM_FAKE_NS_STAT#*:}
+  case "\$2" in
+    %u) printf '%s\n' "\${rest%%:*}"; exit 0 ;;
+    %a) printf '%s\n' "\${rest#*:}"; exit 0 ;;
+  esac
+fi
+exec "$real_stat" "\$@"
+SH
+  chmod +x "$case_dir/fakebin/id" "$case_dir/fakebin/stat"
+}
+
+herdr_lock_ns_path_state() {  # <path>
+  if [ -e "$1" ] || [ -L "$1" ]; then
+    # A fixed, known path: ls is the portable way to read mode and numeric owner.
+    # shellcheck disable=SC2012
+    ls -ldn "$1" 2>/dev/null | awk '{print $1, $3, $4}'
+  else
+    printf 'absent'
+  fi
+}
+
+run_herdr_lock_ns_teardown() {  # <case-dir> <fake-uid> [stat-spec]
+  local case_dir=$1 fake_uid=$2 stat_spec=${3:-} rc=0
+  FM_FAKE_ACCOUNT_UID="$fake_uid" FM_FAKE_NS_STAT="$stat_spec" \
+    FM_FAKE_HERDR_LOG="$case_dir/herdr.log" FM_FAKE_HERDR_CLOSED="$case_dir/closed" \
+    FM_BACKEND_HERDR_IDLE_SHELL_PROOF_POLLS=1 \
+    run_teardown "$case_dir" --force > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  return "$rc"
+}
+
+new_herdr_lock_ns_case() {  # <name>
+  local case_dir
+  case_dir=$(make_case "$1")
+  write_meta "$case_dir" local-only ship
+  configure_flat_herdr_teardown_case "$case_dir"
+  configure_herdr_lock_ns_shims "$case_dir"
+  : > "$case_dir/herdr.log"
+  : > "$case_dir/state/task-x1.status"
+  printf '%s' "$case_dir"
+}
+
+assert_herdr_lock_ns_refused() {  # <case-dir> <label>
+  local case_dir=$1 label=$2
+  assert_grep "presentation lock could not be resolved" "$case_dir/stderr" \
+    "$label: the namespace refusal was not explained visibly"
+  [ -e "$case_dir/state/task-x1.meta" ] || fail "$label: refusal erased the durable endpoint metadata"
+  [ -d "$case_dir/wt" ] || fail "$label: refusal removed the isolated copy"
+  [ ! -e "$case_dir/closed" ] || fail "$label: refusal attempted a pane close without the lock"
+}
+
+test_herdr_teardown_presentation_lock_namespace_is_per_account() {
+  local fake_uid own_ns legacy legacy_before legacy_after own_before case_dir rc lock linux_arms=0
+  fake_uid=$(herdr_lock_ns_fake_uid)
+  [ "$fake_uid" != "$(id -u)" ] || fail "herdr-lock-ns: fixture account uid collides with the running account"
+  own_ns="/tmp/firstmate-herdr-presentation-$fake_uid"
+  legacy=/tmp/firstmate-herdr-presentation
+  [ ! -e "$own_ns" ] && [ ! -L "$own_ns" ] \
+    || fail "herdr-lock-ns: fixture namespace $own_ns already exists; refusing to reuse it"
+  printf '%s\n' "$own_ns" >> "$FM_TEST_CLEANUP_REGISTRY"
+  mkdir -m 700 "$own_ns" || fail "herdr-lock-ns: could not stage $own_ns"
+  legacy_before=$(herdr_lock_ns_path_state "$legacy")
+
+  # This account's own name, really owned by another uid, is still refused and
+  # is left exactly as it was.
+  own_before=$(herdr_lock_ns_path_state "$own_ns")
+  case_dir=$(new_herdr_lock_ns_case herdr-lock-ns-foreign-owner)
+  rc=0; run_herdr_lock_ns_teardown "$case_dir" "$fake_uid" || rc=$?
+  [ "$rc" -ne 0 ] || fail "herdr-lock-ns-foreign-owner: teardown adopted a namespace another uid owns"
+  assert_herdr_lock_ns_refused "$case_dir" herdr-lock-ns-foreign-owner
+  [ "$(herdr_lock_ns_path_state "$own_ns")" = "$own_before" ] \
+    || fail "herdr-lock-ns-foreign-owner: refusal changed the foreign-owned namespace: $(herdr_lock_ns_path_state "$own_ns")"
+
+  if [ "$(uname -s)" != Darwin ]; then
+    linux_arms=1
+    # The old shared name is owned by another uid whenever it exists here, as
+    # on a host where a second account created it first; this account's
+    # teardown no longer consults it and completes in its own namespace.
+    case_dir=$(new_herdr_lock_ns_case herdr-lock-ns-other-account)
+    run_herdr_lock_ns_teardown "$case_dir" "$fake_uid" "$own_ns:$fake_uid:700" \
+      || fail "herdr-lock-ns-other-account: teardown was blocked: $(cat "$case_dir/stderr")"
+    [ -e "$case_dir/closed" ] || fail "herdr-lock-ns-other-account: the pane was not closed under the lock"
+    [ ! -e "$case_dir/state/task-x1.meta" ] || fail "herdr-lock-ns-other-account: teardown left the metadata behind"
+    grep -q "teardown task-x1 complete" "$case_dir/stdout" \
+      || fail "herdr-lock-ns-other-account: teardown did not report completion"
+    lock=$(FM_FAKE_ACCOUNT_UID="$fake_uid" FM_FAKE_NS_STAT="$own_ns:$fake_uid:700" \
+      FM_FAKE_HERDR_LOG="$case_dir/herdr.log" FM_FAKE_HERDR_CLOSED="$case_dir/closed" \
+      PATH="$case_dir/fakebin:$PATH" \
+      bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_presentation_session_lock_path default' "$ROOT") \
+      || fail "herdr-lock-ns-other-account: could not resolve the fixture account's lock path"
+    case "$lock" in
+      "$own_ns"/order-*.lock) ;;
+      *) fail "herdr-lock-ns-other-account: the lock is not in this account's namespace: $lock" ;;
+    esac
+
+    # This account's own name with the right owner but the wrong mode is refused.
+    case_dir=$(new_herdr_lock_ns_case herdr-lock-ns-wrong-mode)
+    rc=0; run_herdr_lock_ns_teardown "$case_dir" "$fake_uid" "$own_ns:$fake_uid:755" || rc=$?
+    [ "$rc" -ne 0 ] || fail "herdr-lock-ns-wrong-mode: teardown adopted a namespace that is not mode 700"
+    assert_herdr_lock_ns_refused "$case_dir" herdr-lock-ns-wrong-mode
+    [ -d "$own_ns" ] || fail "herdr-lock-ns-wrong-mode: refusal removed the namespace"
+  fi
+
+  legacy_after=$(herdr_lock_ns_path_state "$legacy")
+  [ "$legacy_after" = "$legacy_before" ] \
+    || fail "herdr-lock-ns: teardown changed the old shared namespace: $legacy_before -> $legacy_after"
+  rm -rf "$own_ns"
+  if [ "$linux_arms" = 1 ]; then
+    pass "herdr teardown takes its lock in a per-account namespace another account cannot block, and still refuses a foreign-owned or wrong-mode one"
+  else
+    pass "herdr teardown refuses a foreign-owned per-account namespace (owner-shim arms need the non-Darwin stat branch; skipped on Darwin)"
+  fi
+}
+
 configure_secondmate_with_herdr_child() {  # <case-dir>
   local case_dir=$1 home="$1/secondmate-home"
   mkdir -p "$home/state" "$home/data" "$home/config" "$home/projects"
@@ -2996,10 +3941,206 @@ test_teardown_retains_v1_journal_when_workspace_query_ambiguous() {
   pass "teardown retains a v1 presentation journal when the workspace query is ambiguous"
 }
 
+# The watcher's per-window timer markers are keyed by the ENDPOINT, not by the
+# task id, so every other cleanup list in bin/fm-teardown.sh missed them: each
+# retired window left a .hash-, .count-, .stale-, .stale-since-, and
+# .wedge-escalations- set behind, and a leftover .stale-since- plus
+# .wedge-escalations- pair is a live wedge episode with no window behind it - the
+# watcher keeps ageing that counter and re-alerting about finished work (observed
+# up to escalation 10 on a task whose record, copy, and backlog row were gone).
+#
+# The key derives from the endpoint: bin/fm-watch-key-lib.sh owns both forms, the
+# current `v3.<sha256>` and the pre-migration `:`/`/`/`.` -> `_` suffix an
+# upgraded home still carries. Both must be retired, and only for THIS task's
+# window: a marker keyed by another endpoint may belong to a live worker, whose
+# escalation history erasing would silence a genuine wedge.
+seed_window_timer_markers() {  # <case-dir> <window>
+  local state="$1/state" window=$2 marker
+  while IFS= read -r marker; do
+    [ -n "$marker" ] || continue
+    printf '0\n' > "$state/$marker"
+  done < <(window_marker_names "$window")
+}
+
+# The marker family this cleanup owns is bin/fm-watch-key-lib.sh's inventory, so
+# these cases call it rather than restating the filenames they expect.
+. "$ROOT/bin/fm-watch-key-lib.sh"
+
+# Record a second task in the same home. A live window is one a recorded task
+# owns, which is exactly what the orphan sweep must respect, so the "leave the
+# other window alone" cases need this rather than a bare endpoint string.
+write_other_task_meta() {  # <case-dir> <task-id> <window>
+  local case_dir=$1 id=$2 window=$3
+  fm_write_meta "$case_dir/state/$id.meta" \
+    "window=$window" \
+    "endpoint_task_id=$id" \
+    "worktree=$case_dir/wt-$id" \
+    "project=$case_dir/project" \
+    "kind=ship" \
+    "mode=local-only" \
+    "spawn_gen=teardown-test-$id"
+}
+
+test_teardown_retires_own_window_timer_markers_only() {
+  local case_dir marker
+  case_dir=$(make_case retire-window-timers)
+  write_meta "$case_dir" local-only ship
+  # write_meta records the endpoint this task's markers are keyed by; a second
+  # recorded task represents work still under supervision in the same home.
+  write_other_task_meta "$case_dir" task-live "firstmate:fm-task-live"
+  seed_window_timer_markers "$case_dir" "firstmate:fm-task-x1"
+  seed_window_timer_markers "$case_dir" "firstmate:fm-task-live"
+
+  run_teardown "$case_dir" --force > "$case_dir/stdout" 2> "$case_dir/stderr" \
+    || fail "retire-window-timers: teardown failed: $(cat "$case_dir/stderr")"
+
+  while IFS= read -r marker; do
+    [ -n "$marker" ] || continue
+    assert_absent "$case_dir/state/$marker" \
+      "teardown left the retired window's $marker behind, so its escalation timers keep ageing"
+  done < <(window_marker_names "firstmate:fm-task-x1")
+  while IFS= read -r marker; do
+    [ -n "$marker" ] || continue
+    assert_present "$case_dir/state/$marker" \
+      "teardown removed another live window's $marker"
+  done < <(window_marker_names "firstmate:fm-task-live")
+  pass "teardown retires its own window's whole timer family and leaves another live window's alone"
+}
+
+# A relaunch that moved the task to a new endpoint must retire the abandoned
+# window too, or the leftover timers keep alerting on the same finished task.
+# The pre-relaunch record is the only place that abandoned window is named.
+test_teardown_retires_the_window_a_relaunch_abandoned() {
+  local case_dir marker
+  case_dir=$(make_case retire-window-timers-relaunch)
+  write_meta "$case_dir" local-only ship
+  fm_write_meta "$case_dir/state/task-x1.control-relaunch.meta-prior" \
+    "window=firstmate:fm-task-x1-old" \
+    "endpoint_task_id=task-x1" \
+    "worktree=$case_dir/wt" \
+    "project=$case_dir/project" \
+    "kind=ship" \
+    "mode=local-only"
+  seed_window_timer_markers "$case_dir" "firstmate:fm-task-x1-old"
+
+  run_teardown "$case_dir" --force > "$case_dir/stdout" 2> "$case_dir/stderr" \
+    || fail "retire-window-timers-relaunch: teardown failed: $(cat "$case_dir/stderr")"
+
+  while IFS= read -r marker; do
+    [ -n "$marker" ] || continue
+    assert_absent "$case_dir/state/$marker" \
+      "teardown left the window a relaunch abandoned behind"
+  done < <(window_marker_names "firstmate:fm-task-x1-old")
+  pass "teardown also retires the window a relaunch abandoned for this same task"
+}
+
+# A pre-relaunch record naming a DIFFERENT task is not this record's evidence,
+# so its window must not be read as abandoned by this task.
+test_teardown_ignores_a_prior_record_for_another_task() {
+  local case_dir marker
+  case_dir=$(make_case retire-window-timers-foreign-prior)
+  write_meta "$case_dir" local-only ship
+  fm_write_meta "$case_dir/state/task-x1.control-relaunch.meta-prior" \
+    "window=firstmate:fm-task-other" \
+    "endpoint_task_id=task-other" \
+    "worktree=$case_dir/wt" \
+    "project=$case_dir/project" \
+    "kind=ship" \
+    "mode=local-only"
+  write_other_task_meta "$case_dir" task-other "firstmate:fm-task-other"
+  seed_window_timer_markers "$case_dir" "firstmate:fm-task-other"
+
+  run_teardown "$case_dir" --force > "$case_dir/stdout" 2> "$case_dir/stderr" \
+    || fail "retire-window-timers-foreign-prior: teardown failed: $(cat "$case_dir/stderr")"
+
+  while IFS= read -r marker; do
+    [ -n "$marker" ] || continue
+    assert_present "$case_dir/state/$marker" \
+      "teardown retired a window named only by another task's pre-relaunch record"
+  done < <(window_marker_names "firstmate:fm-task-other")
+  pass "teardown ignores a pre-relaunch record that names a different task"
+}
+
+# The 240-family backlog a home already carries: legacy-form families whose
+# endpoint no recorded task owns any more. Today's watcher never writes that form
+# again, so a family the registry does not claim is unambiguous rubbish - while a
+# family whose endpoint IS still recorded belongs to a live task and must stay.
+test_teardown_prunes_orphan_legacy_window_timers_only() {
+  local case_dir live_window orphan_window marker
+  case_dir=$(make_case prune-orphan-window-timers)
+  write_meta "$case_dir" local-only ship
+  # Deliberately NOT this task's own endpoint (write_meta records
+  # firstmate:fm-task-x1), or the per-task retirement would legitimately remove
+  # it and the sweep would never be the thing under test.
+  live_window="firstmate:fm-task-live"
+  orphan_window="default:w1:p8B"
+  write_other_task_meta "$case_dir" task-live "$live_window"
+  seed_window_timer_markers "$case_dir" "$live_window"
+  seed_window_timer_markers "$case_dir" "$orphan_window"
+  # A task-keyed marker borrows the paused- prefix but is not a window marker;
+  # its owner retires it with the task.
+  printf '0\n' > "$case_dir/state/.paused-overdue-task-elsewhere"
+
+  run_teardown "$case_dir" --force > "$case_dir/stdout" 2> "$case_dir/stderr" \
+    || fail "prune-orphan-window-timers: teardown failed: $(cat "$case_dir/stderr")"
+
+  while IFS= read -r marker; do
+    [ -n "$marker" ] || continue
+    case "$marker" in
+      # The current-form key of a window the task does not own is not this
+      # cleanup's evidence: only the legacy form spells its endpoint.
+      *-v3.*) continue ;;
+    esac
+    assert_absent "$case_dir/state/$marker" \
+      "the orphan legacy window timer $marker survived the sweep"
+  done < <(window_marker_names "$orphan_window")
+  # The current-form key alone is never evidence of ownership: only a legacy-form
+  # name spells its endpoint, which is what makes this sweep decidable at all.
+  assert_present "$case_dir/state/.wedge-escalations-$(window_key "$orphan_window")" \
+    "the sweep removed a current-form marker it cannot attribute to a recorded window"
+  while IFS= read -r marker; do
+    [ -n "$marker" ] || continue
+    assert_present "$case_dir/state/$marker" \
+      "the sweep removed a live task's window timer $marker"
+  done < <(window_marker_names "$live_window")
+  assert_present "$case_dir/state/.paused-overdue-task-elsewhere" \
+    "the sweep removed a task-keyed marker that merely shares a window prefix"
+  pass "teardown sweeps legacy window timers no recorded task owns and keeps every live or task-keyed marker"
+}
+
+# A supported long endpoint (a 250-byte tmux session name, which the tmux
+# endpoint shape admits, plus the pinned `fm-<id>` pane name) makes the legacy key
+# form, which does not bound its length, overflow NAME_MAX. No file that long can
+# exist, but `rm -f` on such a name fails with ENAMETOOLONG and the nonzero status
+# would abort a teardown whose endpoint and worktree are already destroyed. The
+# current-form family must still be retired.
+test_teardown_tolerates_a_legacy_key_over_name_max() {
+  local case_dir window key
+  case_dir=$(make_case retire-long-endpoint-window-timers)
+  window="$(printf '%250s' '' | tr ' ' s):fm-task-x1"
+  [ "${#window}" -ge 260 ] || fail "long endpoint fixture is too short: ${#window} bytes"
+  write_meta "$case_dir" local-only ship "$case_dir/wt" "$window"
+  seed_window_timer_markers "$case_dir" "$window"
+  key=$(window_key "$window")
+
+  run_teardown "$case_dir" --force > "$case_dir/stdout" 2> "$case_dir/stderr" \
+    || fail "retire-long-endpoint-window-timers: teardown failed: $(cat "$case_dir/stderr")"
+
+  assert_absent "$case_dir/state/.wedge-escalations-$key" \
+    "a long endpoint's current-form escalation count survived teardown"
+  assert_absent "$case_dir/state/.stale-since-$key" \
+    "a long endpoint's current-form stale timer survived teardown"
+  assert_absent "$case_dir/state/task-x1.meta" \
+    "retire-long-endpoint-window-timers: teardown did not complete"
+  pass "teardown retires a long endpoint's current-form timers instead of failing on its over-long legacy name"
+}
+
 # --- Fix 1: conclude/abort the task's own parked no-mistakes run before the
 # worker is removed, and Fix 2: reap leaked descendant processes rooted under
 # the task's own worktree/tasktmp - both exercised through the real teardown
-# path (bin/fm-teardown.sh), never by matching its source text. ------------
+# path (bin/fm-teardown.sh), never by matching its source text. Fix 2 also
+# covers its own call chain: a process that requested this cleanup is spared by
+# pid, by process group, and by an ancestry that cannot be established. ------
 
 # A parked-at-a-gate `axi status` TOON payload for <branch>/<head>, matching
 # the shape no-mistakes actually emits (see tests/fm-crew-state.test.sh's
@@ -3070,6 +4211,93 @@ land_shippable_commit() {
   wt_commit "$case_dir" "shippable work"
   git -C "$case_dir/wt" push -q origin fm/task-x1
   git -C "$case_dir/project" fetch -q origin
+}
+
+# Cleanup keeps the task's no-mistakes pipeline spend in this home's records
+# (bin/fm-pipeline-spend.sh) while the task branch that attributes its runs and
+# the task record still exist, then removes both as before.
+test_teardown_records_the_task_pipeline_spend() {
+  local case_dir rc=0 ledger
+  case_dir=$(make_case pipeline-spend)
+  write_meta "$case_dir" no-mistakes ship
+  : > "$case_dir/config/pipeline-spend"
+  land_shippable_commit "$case_dir"
+  mkdir -p "$case_dir/nm"
+  python3 - "$case_dir/nm/state.sqlite" "$case_dir/project" "$(date +%s)" <<'PY'
+import sqlite3
+import sys
+
+database, project, created = sys.argv[1], sys.argv[2], int(sys.argv[3])
+db = sqlite3.connect(database)
+db.executescript("""
+    CREATE TABLE repos (id TEXT PRIMARY KEY, working_path TEXT NOT NULL UNIQUE);
+    CREATE TABLE runs (id TEXT PRIMARY KEY, repo_id TEXT NOT NULL, branch TEXT NOT NULL,
+                       status TEXT NOT NULL, created_at INTEGER NOT NULL);
+    CREATE TABLE agent_invocations (id TEXT, run_id TEXT, purpose TEXT, session_mode TEXT,
+        started_at INTEGER, exit_status TEXT, duration_ms INTEGER, input_tokens INTEGER,
+        output_tokens INTEGER, cache_read_tokens INTEGER, cache_creation_tokens INTEGER,
+        delta_input_tokens INTEGER, delta_output_tokens INTEGER, delta_cache_read_tokens INTEGER);
+""")
+db.execute("INSERT INTO repos VALUES ('r1', ?)", (project,))
+db.execute("INSERT INTO runs VALUES ('01RUN', 'r1', 'fm/task-x1', 'completed', ?)", (created,))
+db.execute("INSERT INTO agent_invocations VALUES ('i1', '01RUN', 'review', 'cold', ?, 'ok', 100, 7, 8, 9, 10, 7, 8, 9)",
+           (created,))
+db.execute("INSERT INTO agent_invocations VALUES ('i2', '01RUN', 'review', 'cold', ?, 'cancelled', 50, "
+           "NULL, NULL, NULL, NULL, NULL, NULL, NULL)", (created + 1,))
+db.commit()
+PY
+  (
+    export NM_HOME="$case_dir/nm" FM_FAKE_AXI_OVERVIEW="repo: $case_dir/project"
+    run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr"
+  ) || rc=$?
+
+  expect_code 0 "$rc" "pipeline-spend: teardown should succeed"
+  ledger=$case_dir/data/pipeline-spend.jsonl
+  assert_present "$ledger" "pipeline-spend: teardown left no pipeline spend record"
+  jq -e '
+    .task == "task-x1" and .spawn_gen == "teardown-test-task-x1"
+    and .source == "no-mistakes-state" and .branch == "fm/task-x1"
+    and [.runs[].id] == ["01RUN"]
+    and .total.invocations == 2 and .total.exit == {"ok": 1, "cancelled": 1}
+    and .total.input_tokens == {"total": 7, "unknown": 1}
+  ' "$ledger" >/dev/null || fail "pipeline-spend: the recorded spend is wrong: $(cat "$ledger")"
+  assert_absent "$case_dir/state/task-x1.meta" "pipeline-spend: teardown kept the task record"
+  ! git -C "$case_dir/project" show-ref --verify --quiet refs/heads/fm/task-x1 \
+    || fail "pipeline-spend: teardown kept the task branch"
+  pass "teardown records the task's pipeline spend before removing its branch and record"
+}
+
+test_teardown_skips_pipeline_spend_when_disabled() {
+  local case_dir rc=0
+  case_dir=$(make_case pipeline-spend-disabled)
+  write_meta "$case_dir" no-mistakes ship
+  land_shippable_commit "$case_dir"
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  expect_code 0 "$rc" "pipeline-spend-disabled: teardown should succeed"
+  assert_absent "$case_dir/data/pipeline-spend.jsonl" \
+    "pipeline-spend-disabled: teardown created a spend ledger without opt-in"
+  assert_absent "$case_dir/state/task-x1.meta" \
+    "pipeline-spend-disabled: teardown kept the task record"
+  pass 'teardown skips all pipeline-spend recording when the home has not opted in'
+}
+
+# An owned ship task whose local copy is already gone still leaves a durable
+# account: the recorder writes an unavailable-source line before the record goes.
+test_teardown_records_unavailable_spend_for_a_gone_worktree() {
+  local case_dir rc=0 ledger
+  case_dir=$(make_case pipeline-spend-gone)
+  write_windowless_legacy_meta "$case_dir" no-mistakes ship "$case_dir/missing-wt"
+  : > "$case_dir/config/pipeline-spend"
+  seed_backlog_in_flight "$case_dir"
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  expect_code 0 "$rc" "pipeline-spend-gone: teardown should succeed"
+  ledger=$case_dir/data/pipeline-spend.jsonl
+  assert_present "$ledger" "pipeline-spend-gone: teardown left no pipeline spend record"
+  jq -e '.task == "task-x1" and .source == "unavailable" and .total == null
+    and (.reason | contains("is gone"))' "$ledger" >/dev/null \
+    || fail "pipeline-spend-gone: the recorded spend is wrong: $(cat "$ledger")"
+  assert_absent "$case_dir/state/task-x1.meta" "pipeline-spend-gone: teardown kept the task record"
+  pass "teardown records unavailable pipeline spend for an owned ship task whose copy is gone"
 }
 
 test_parked_own_run_is_aborted_before_teardown() {
@@ -3738,6 +4966,137 @@ test_leaked_tasktmp_process_is_reaped() {
   pass "a leaked descendant process rooted under the task's per-task tasktmp is reaped by teardown too"
 }
 
+# An operator can ask for a cleanup from a harness whose own cwd sits inside the
+# copy being cleaned; that harness is then an ancestor selected by the cwd scan
+# like any leaked process. Sparing it must not stop the reap from working on the
+# processes that really are leftovers.
+test_protected_ancestor_in_worktree_survives_while_siblings_are_reaped() {
+  local case_dir rc sibling
+  case_dir=$(make_case ancestor-in-worktree-reap)
+  write_meta "$case_dir" no-mistakes ship
+  land_shippable_commit "$case_dir"
+
+  ( cd "$case_dir/wt" && exec sleep 300 ) &
+  sibling=$!
+  disown
+  sleep 0.3
+  kill -0 "$sibling" 2>/dev/null || fail "ancestor-in-worktree-reap: setup sleeper did not start"
+
+  rc=0
+  run_teardown_from_dir "$case_dir/wt" "$case_dir" \
+    > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+
+  if kill -0 "$sibling" 2>/dev/null; then
+    kill -KILL "$sibling" 2>/dev/null || true
+    fail "ancestor-in-worktree-reap: an ordinary leaked process stopped being reaped once ancestors were spared"
+  fi
+  assert_present "$case_dir/ancestor-survived" \
+    "ancestor-in-worktree-reap: teardown killed the shell that asked for the cleanup: $(cat "$case_dir/stderr")"
+  assert_grep "refusing to signal protected ancestor process(es) for task-x1:" "$case_dir/stderr" \
+    "ancestor-in-worktree-reap: teardown did not report sparing the protected ancestor"
+  expect_code 0 "$rc" "ancestor-in-worktree-reap: sparing an ancestor must not fail the cleanup"
+  pass "an ancestor whose cwd is under the cleaned copy is spared, and the real leftovers are still reaped"
+}
+
+# The process-group fallback signals a whole group at once, so one protected
+# member has to refuse the group rather than let the pid filter admit the rest.
+test_process_group_holding_protected_ancestor_is_not_signalled() {
+  local case_dir rc path_without_lsof
+  case_dir=$(make_case protected-ancestor-process-group)
+  write_meta "$case_dir" no-mistakes ship
+  land_shippable_commit "$case_dir"
+  path_without_lsof=$(make_path_without_lsof "$case_dir")
+
+  cat > "$case_dir/fakebin/tmux" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = display-message ] && [ "${*: -1}" = '#{pane_pid}' ]; then
+  cat "$FM_FAKE_PANE_PID_FILE" 2>/dev/null
+fi
+exit 0
+SH
+  cat > "$case_dir/group-runner" <<SH
+#!/usr/bin/env bash
+cd "$case_dir/wt" || exit 9
+FM_ROOT_OVERRIDE="$ROOT" \\
+FM_STATE_OVERRIDE="$case_dir/state" \\
+FM_DATA_OVERRIDE="$case_dir/data" \\
+FM_CONFIG_OVERRIDE="$case_dir/config" \\
+PATH="$case_dir/fakebin:$path_without_lsof" \\
+  "$TEARDOWN" task-x1
+SH
+  chmod +x "$case_dir/fakebin/tmux" "$case_dir/group-runner"
+
+  # The ancestor leads its own process group, then forks a child into a fresh
+  # group before that child runs the cleanup, so the created group is neither
+  # the cleanup's own group nor free of this cleanup's ancestry.
+  rc=0
+  FM_FAKE_PANE_PID_FILE="$case_dir/pane-pid" \
+  FM_GROUP_MARKER="$case_dir/ancestor-survived" \
+  perl -e '
+    setpgrp(0, 0) or die "setpgrp: $!";
+    open(my $pane, ">", $ENV{FM_FAKE_PANE_PID_FILE}) or die "pane pid: $!";
+    print $pane "$$\n";
+    close $pane;
+    my $child = fork();
+    die "fork: $!" unless defined $child;
+    if ($child == 0) {
+      setpgrp(0, 0) or die "setpgrp child: $!";
+      exec @ARGV;
+      exit 9;
+    }
+    waitpid($child, 0);
+    open(my $marker, ">", $ENV{FM_GROUP_MARKER}) or die "marker: $!";
+    print $marker "survived\n";
+    close $marker;
+  ' "$case_dir/group-runner" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+
+  assert_present "$case_dir/ancestor-survived" \
+    "protected-ancestor-process-group: teardown signalled a group holding its own ancestor: $(cat "$case_dir/stderr")"
+  assert_grep "because it holds this cleanup's own ancestor process(es):" "$case_dir/stderr" \
+    "protected-ancestor-process-group: teardown did not report refusing the whole group"
+  assert_no_grep "reaping leaked worktree process group" "$case_dir/stderr" \
+    "protected-ancestor-process-group: teardown reaped a group holding its own ancestor"
+  expect_code 0 "$rc" "protected-ancestor-process-group: refusing the group must not fail the cleanup"
+  pass "a process group holding this cleanup's own ancestor is refused whole, not filtered by pid"
+}
+
+# Ancestry that cannot be established must never authorize a signal: the only
+# acceptable failure mode is an incomplete reap reported for manual handling.
+test_unknown_ancestry_skips_every_target() {
+  local case_dir rc pid
+  case_dir=$(make_case unknown-ancestry-skip)
+  write_meta "$case_dir" no-mistakes ship
+  land_shippable_commit "$case_dir"
+
+  ( cd "$case_dir/wt" && exec sleep 300 ) &
+  pid=$!
+  disown
+  sleep 0.3
+  kill -0 "$pid" 2>/dev/null || fail "unknown-ancestry-skip: setup sleeper did not start"
+
+  cat > "$case_dir/fakebin/ps" <<'SH'
+#!/usr/bin/env bash
+# Only the parent-chain query fails; every other ps read passes through.
+if [ "${1:-}" = -o ] && [ "${2:-}" = ppid= ]; then
+  exit 1
+fi
+exec "$REAL_PS_FOR_TEST" "$@"
+SH
+  chmod +x "$case_dir/fakebin/ps"
+
+  rc=0
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+
+  if ! kill -0 "$pid" 2>/dev/null; then
+    fail "unknown-ancestry-skip: teardown signalled a target it could not prove was not its own ancestor"
+  fi
+  kill -KILL "$pid" 2>/dev/null || true
+  assert_grep "cannot verify which processes are this cleanup's own ancestors for task-x1" "$case_dir/stderr" \
+    "unknown-ancestry-skip: teardown did not report the unprovable ancestry"
+  expect_code 0 "$rc" "unknown-ancestry-skip: an unprovable ancestry must not fail the cleanup"
+  pass "an unprovable ancestry skips every target instead of risking a kill"
+}
+
 test_lsof_absent_reaps_tmux_process_group() {
   local case_dir rc pid path_without_lsof
   case_dir=$(make_case lsof-absent-process-group-reap)
@@ -4252,6 +5611,18 @@ test_forced_secondmate_own_missing_adapter_sibling_refuses_before_child_cleanup
 test_retained_sources_still_reach_the_ordinary_refusal
 test_local_only_fork_remote_allows
 test_teardown_closes_the_backlog_item_itself
+test_teardown_close_never_claims_a_merge_it_did_not_read
+test_teardown_records_a_renderer_accepted_link_as_an_unconfirmed_note
+test_teardown_close_without_a_merge_clears_an_earlier_pr_link
+test_teardown_close_keeps_the_link_when_the_close_itself_fails
+test_teardown_verified_close_drops_another_link_no_run_verified
+test_teardown_records_the_merge_the_forge_confirms
+test_teardown_close_states_an_unreadable_pr_without_claiming_a_merge
+test_teardown_retain_never_claims_a_merge_it_did_not_read
+test_teardown_close_keeps_every_link_it_downgrades
+test_teardown_retain_keeps_every_link_it_downgrades
+test_teardown_records_a_long_but_recordable_pr_link_as_its_unconfirmed_note
+test_teardown_closes_a_gerrit_task_with_its_change_url_as_a_note
 test_teardown_manual_backend_leaves_the_backlog_to_the_operator
 test_local_only_truly_unpushed_refuses
 test_local_only_merged_to_local_main_allows
@@ -4265,6 +5636,7 @@ test_herdr_teardown_clears_escalation_marker
 test_herdr_flat_teardown_refuses_orphaning_records_then_retry_completes
 test_herdr_flat_teardown_refuses_records_on_unparseable_presence
 test_herdr_flat_teardown_preflight_refuses_before_changes
+test_herdr_teardown_presentation_lock_namespace_is_per_account
 test_forced_secondmate_herdr_child_preflight_refuses_before_changes
 test_forced_secondmate_teardown_holds_descendant_lifecycle_locks
 test_forced_secondmate_herdr_child_retains_records_when_close_unconfirmed
@@ -4277,6 +5649,11 @@ test_teardown_retains_journal_bound_to_another_pane
 test_teardown_retires_v1_journal_when_projected_workspace_gone
 test_teardown_retains_v1_journal_when_projected_workspace_present
 test_teardown_retains_v1_journal_when_workspace_query_ambiguous
+test_teardown_retires_own_window_timer_markers_only
+test_teardown_retires_the_window_a_relaunch_abandoned
+test_teardown_ignores_a_prior_record_for_another_task
+test_teardown_prunes_orphan_legacy_window_timers_only
+test_teardown_tolerates_a_legacy_key_over_name_max
 test_squash_merged_branch_deleted_allows
 test_squash_merged_pr_allows_when_head_ancestor_of_pr_head
 test_no_pr_recorded_discovers_merged_pr_by_branch_allows
@@ -4289,8 +5666,12 @@ test_squash_merged_stale_local_refuses_when_forge_unreachable
 test_pr_check_does_not_refresh_stale_pr_head
 test_pr_check_records_remote_head_when_local_lags
 test_content_in_default_fallback_allows
+test_content_fallback_uses_recorded_base_branch
 test_content_fallback_refreshes_stale_origin_ref
 test_dirty_worktree_refuses
+test_untracked_only_refusal_diagnostic
+test_tracked_edit_refusal_diagnostic
+test_mixed_refusal_diagnostic
 test_gh_error_and_content_absent_refuses
 test_legacy_record_without_the_flag_refuses
 test_windowless_legacy_record_with_gone_worktree_tears_down
@@ -4314,6 +5695,9 @@ test_transient_index_lock_clears_after_first_attempt_and_retry_succeeds
 test_persistent_index_lock_exhausts_retries_and_refuses_loudly
 test_empty_retry_wait_uses_default_without_aborting
 test_fractional_legacy_retry_wait_refuses_without_arithmetic_error
+test_teardown_records_the_task_pipeline_spend
+test_teardown_skips_pipeline_spend_when_disabled
+test_teardown_records_unavailable_spend_for_a_gone_worktree
 test_parked_own_run_is_aborted_before_teardown
 test_parked_own_run_concludes_on_passed_with_override_after_abort
 test_parked_own_run_concludes_on_passed_with_skips_after_abort
@@ -4338,6 +5722,9 @@ test_another_branchs_parked_run_is_never_touched
 test_own_autonomous_run_is_left_alone
 test_leaked_worktree_process_is_reaped
 test_leaked_tasktmp_process_is_reaped
+test_protected_ancestor_in_worktree_survives_while_siblings_are_reaped
+test_process_group_holding_protected_ancestor_is_not_signalled
+test_unknown_ancestry_skips_every_target
 test_lsof_absent_reaps_tmux_process_group
 test_lsof_error_refuses_before_removal
 test_reused_pid_identity_is_not_force_killed
